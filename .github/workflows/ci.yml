@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }}, Go 1.26, CGO=0)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go from go.mod
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+
+      - name: Verify zero external Go dependencies
+        shell: bash
+        run: |
+          go version
+          if [ -s go.sum ]; then
+            echo "error: go.sum must not contain external dependencies" >&2
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit and falsification tests (CGO=0)
+        run: go test -v -count=1 ./...
+
+      - name: Run race detector on Linux
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race -count=1 ./...
+
+      - name: Build CLI and run deterministic benchmark suite
+        shell: bash
+        run: |
+          ext=""
+          if [ "${RUNNER_OS}" = "Windows" ]; then ext=".exe"; fi
+          go build -o "sakiyomi${ext}" ./cmd/sakiyomi
+          "./sakiyomi${ext}" bench

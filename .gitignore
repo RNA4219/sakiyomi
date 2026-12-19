@@ -1,0 +1,9 @@
+sakiyomi
+sakiyomi.exe
+bin/
+dist/
+*.test
+*.out
+coverage.txt
+.DS_Store
+.tmp_bench/
