@@ -49,7 +49,7 @@ func TestCLIEndToEndWarmKVInvalidationAndCrossScopeLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if code, j := captureCLIJSON(t, []string{"version", "--json"}); code != exitOK || j["version"] != "0.4.0" {
+	if code, j := captureCLIJSON(t, []string{"version", "--json"}); code != exitOK || j["version"] != "0.4.1" {
 		t.Fatalf("version exit=%d json=%v", code, j)
 	}
 	if code, _ := captureCLIJSON(t, []string{"ingest", "--workdir", dir, "--input", factsFile, "--json"}); code != exitOK {

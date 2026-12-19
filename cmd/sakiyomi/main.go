@@ -29,7 +29,7 @@ import (
 	"github.com/RNA4219/sakiyomi/store"
 )
 
-const engineVersion = "0.4.0"
+const engineVersion = "0.4.1"
 
 const (
 	exitOK               = 0
@@ -380,6 +380,11 @@ func cmdPlan(args []string) int {
 		scoreByDigest[h.RevisionDigest] = h.CombinedScore
 	}
 	closure := ledger.ExpandClosureAndAssociative(seedIdx, scoreByIdx, effValidAt, *knownSeq, scopes, 1)
+	for dig, sc := range closure.EffectiveScores {
+		if sc > scoreByDigest[dig] {
+			scoreByDigest[dig] = sc
+		}
+	}
 
 	dink, err := planner.OptimizeDinkelbachJCA(
 		ctx, rt, mgr, spec, hw, salt,
@@ -663,6 +668,11 @@ func executeQuerySession(
 		scoreByDigest[h.RevisionDigest] = h.CombinedScore
 	}
 	closure := ledger.ExpandClosureAndAssociative(seedIdx, scoreByIdx, effValidAt, knownSeq, scopes, 1)
+	for dig, sc := range closure.EffectiveScores {
+		if sc > scoreByDigest[dig] {
+			scoreByDigest[dig] = sc
+		}
+	}
 	searchMs := float64(time.Since(tSearch0).Microseconds()) / 1000.0
 
 	var prefetchOutcome *prefetch.PrefetchOutcome
@@ -760,7 +770,7 @@ func executeQuerySession(
 	seedTTFTMs := 0.0
 	didSnapshotRestore := executedAction == string(kvtier.ActionRestoreL1) || executedAction == string(kvtier.ActionRestoreL2)
 	isHybridSSM := spec.Arch == kvtier.ArchHybridSSM || spec.NumSSMLayers > 0
-	if isHybridSSM && !hw.UnifiedMemory && !didSnapshotRestore && zATokLen >= 88 && zATokLen <= 2400 && len(chosen.PromptTokens) >= zATokLen+8 {
+	if isHybridSSM && !hw.UnifiedMemory && !didSnapshotRestore && zATokLen >= 88 && zATokLen <= 12000 && len(chosen.PromptTokens) >= zATokLen+8 {
 		seedSlot := targetSlot
 		if seedSlot < 0 {
 			if resBefore.EmptySlotID >= 0 {
@@ -1299,6 +1309,11 @@ func cmdRPC(args []string) int {
 				sDig[h.RevisionDigest] = h.CombinedScore
 			}
 			cl := ledger.ExpandClosureAndAssociative(seeds, sIdx, effV, req.KnownSeq, sc, 1)
+			for dig, scVal := range cl.EffectiveScores {
+				if scVal > sDig[dig] {
+					sDig[dig] = scVal
+				}
+			}
 			bList, bErr := parseBudgetList(req.Budget)
 			if bErr != nil {
 				writeJSON(map[string]any{"id": req.ID, "status": "error", "error": bErr.Error()})

@@ -549,13 +549,36 @@ func PrepareFormatTokenCache(
 	}
 
 	maxSc := 0.0
+	nonCoreScores := make([]float64, 0, len(groups))
 	for _, g := range groups {
 		if g.MaxScore > maxSc {
 			maxSc = g.MaxScore
 		}
+		if !entityInQuery(g.PrimaryEntityKey) && !g.IsClosureRequired {
+			nonCoreScores = append(nonCoreScores, g.MaxScore)
+		}
 	}
 	if maxSc <= 0 {
 		maxSc = 1.0
+	}
+	sort.Slice(nonCoreScores, func(i, j int) bool { return nonCoreScores[i] > nonCoreScores[j] })
+	hasClusterHaystack := len(nonCoreScores) >= 6 && nonCoreScores[5] > 0
+	clusterRefSc := maxSc
+	if hasClusterHaystack {
+		clusterRefSc = nonCoreScores[5]
+	}
+
+	suppBand := func(g EquivalenceGroup) int {
+		if hasClusterHaystack && g.MaxScore > 1.75*clusterRefSc {
+			return 2 // High-salience secondary / 1-hop associative target
+		}
+		if g.IsClosureRequired || (hasClusterHaystack && g.MaxScore >= 0.48*clusterRefSc) {
+			return 1 // Same-domain canonical cluster shard
+		}
+		if !hasClusterHaystack && g.MaxScore/maxSc >= 0.18 {
+			return 1
+		}
+		return 0 // Weak cross-domain tail
 	}
 
 	ranked := append([]EquivalenceGroup(nil), groups...)
@@ -565,29 +588,21 @@ func PrepareFormatTokenCache(
 		if ei != ej {
 			return ei
 		}
-		ri := ranked[i].MaxScore / maxSc
-		rj := ranked[j].MaxScore / maxSc
-		// For supplemental non-core shards (`rel < 0.45`), use a 2-band coarse filter (`>= 0.18` domain-cluster match vs `< 0.18` weak tail)
-		// so per-query `maxSc` denominator shifts never permute homogeneous cluster shards (`bg-spec-000, 004, 008...`) across turns!
-		if !ei && !ej && ri < 0.45 && rj < 0.45 {
-			bi := 0
-			if ri >= 0.18 {
-				bi = 1
-			}
-			bj := 0
-			if rj >= 0.18 {
-				bj = 1
-			}
+		if !ei && !ej {
+			bi := suppBand(ranked[i])
+			bj := suppBand(ranked[j])
 			if bi != bj {
 				return bi > bj
 			}
-			if ranked[i].PrimaryEntityKey != ranked[j].PrimaryEntityKey {
-				return ranked[i].PrimaryEntityKey < ranked[j].PrimaryEntityKey
+			if bi <= 1 {
+				if ranked[i].PrimaryEntityKey != ranked[j].PrimaryEntityKey {
+					return ranked[i].PrimaryEntityKey < ranked[j].PrimaryEntityKey
+				}
+				if ranked[i].Volatility != ranked[j].Volatility {
+					return ranked[i].Volatility < ranked[j].Volatility
+				}
+				return ranked[i].GroupKey < ranked[j].GroupKey
 			}
-			if ranked[i].Volatility != ranked[j].Volatility {
-				return ranked[i].Volatility < ranked[j].Volatility
-			}
-			return ranked[i].GroupKey < ranked[j].GroupKey
 		}
 		if ranked[i].MaxScore != ranked[j].MaxScore {
 			return ranked[i].MaxScore > ranked[j].MaxScore
@@ -599,9 +614,11 @@ func PrepareFormatTokenCache(
 	})
 
 	coreEntities := make(map[string]bool)
-	for _, g := range ranked {
-		if entityInQuery(g.PrimaryEntityKey) {
-			coreEntities[g.PrimaryEntityKey] = true
+	for rIdx, g := range ranked {
+		if entityInQuery(g.PrimaryEntityKey) || (rIdx < 3 && suppBand(g) == 2) {
+			if g.PrimaryEntityKey != "" {
+				coreEntities[g.PrimaryEntityKey] = true
+			}
 		}
 	}
 	if len(coreEntities) == 0 {

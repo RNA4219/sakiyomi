@@ -58,7 +58,7 @@ flowchart LR
 | `prefetch` | Workflow DAG step-horizon lookahead and byte-capped, energy-conserving async speculative KV prefetching (`SpeculateAsync`) with UMA decode-contention suppression |
 | `delta` | Salsa early-cutoff token/salt signature check, `[QUERY]` semantic-shadowing guard, chained block-hash subtree invalidation, and `<250`-token / Hybrid-SSM fail-closed delta recomputation planner |
 | `bench` | 10-suite deterministic adversarial falsification harness (`sakiyomi bench`) |
-| `cmd/sakiyomi` | Standalone CLI (`v0.4.0`) and zero-daemon-tax persistent `stdio` JSONL `rpc` stream (`~0.80 ms` roundtrip search, memoized `/props` & session-coalesced tier persistence) |
+| `cmd/sakiyomi` | Standalone CLI (`v0.4.1`) and zero-daemon-tax persistent `stdio` JSONL `rpc` stream (`~1.44 ms` roundtrip search over 625-fact corpus, memoized `/props` & session-coalesced tier persistence) |
 
 ---
 
@@ -104,54 +104,60 @@ printf '{"id":"1","op":"ping"}\n{"id":"2","op":"search","query":"ProjectAlpha Ow
 
 ---
 
-## Measured Hardware Benchmarks (`v0.4.0`)
+## Measured Hardware Benchmarks (`v0.4.1` — 3,168 Live Hardware Evaluations)
 
-Evaluated under a strict apples-to-apples fairness protocol on a **148-fact / 297-measurement** bilingual technical + bi-temporal + exception-closure benchmark (`~13.4k` full-context tokens, 16 multi-turn QA queries across 4 sessions: 14 answerable + 2 mandatory abstention):
-- All baseline chunks are pre-tokenized *outside* the `100 ms` `nvidia-smi` power measurement window (`0` extra `/tokenize` HTTP calls during baseline power integration) and ranked by IDF-weighted BM25 with newest-`valid_from` tie-breaking across the identical 4-slot server pool and `/apply-template` + `/completion` unified token space.
-- `Dinkelbach auto` is measured *first* on cold runtime caches, and all GPU KV slots and workspace tier states are flushed between every `(pipeline, budget)` sweep.
+Evaluated under a strict apples-to-apples fairness protocol on an expanded **625-fact / 637-revision** 8-domain bilingual technical + Allen bi-temporal + 2-hop exception-closure + associative multi-hop benchmark (`~13.3k` retrieved full-context tokens, **3,168 live LLM/engine evaluations** across **64 multi-turn QA queries on RTX 3090** [8 topic sessions × 8 turns: 56 answerable + 8 mandatory abstention, served in two 4-tenant concurrent round-robin waves `Wave A: S1..S4 × 8` and `Wave B: S5..S8 × 8` over 4 GPU slots] and **24 multi-turn QA queries on Unified-Memory ARM64** [8 sessions × 3 turns: 21 answerable + 3 mandatory abstention]):
+- All baseline chunks are pre-tokenized *outside* the `100 ms` `nvidia-smi` power measurement window (`0` extra `/tokenize` HTTP calls during baseline power integration), formatted with explicit `[valid_from..valid_to]` temporal intervals and cross-scope notices, ranked by IDF-weighted BM25 with newest-`valid_from` tie-breaking, and given oracle 4-slot session hints (`slot_hint = 0..3`) — whereas **`sakiyomi` receives zero slot hints** and routes/evicts all 8 sessions across 4 GPU slots autonomously via boilerplate-subtracted LCP + 4-way `(UpdatedAtUnixMs, Epoch)` LRU replacement.
+- `Dinkelbach auto` is measured *first* on cold runtime caches, all GPU KV slots and workspace tier states are physically flushed between every `(pipeline, budget)` sweep, and paired statistical significance is verified via **1,000-resample session-stratified bootstrap 95% confidence intervals** across the 8 session clusters.
 
-### 1. Discrete GPU Workstation (`RTX 3090 24 GB PCIe 4.0`, Hybrid Gated-DeltaNet + GQA 35B MoE, 4 Slots, INT8 `q8_0` KV)
+### 1. Discrete GPU Workstation (`RTX 3090 24 GB PCIe 4.0`, Hybrid Gated-DeltaNet + GQA 35B MoE, 4 Slots, INT8 `q8_0` KV — 64 Queries × 45 Sweeps = 2,880 Live Evaluations)
 
 | Budget | `sakiyomi` Acc (`Ans`/`Abs`) | `sakiyomi` `T_reuse / T_total` | `sakiyomi` TTFT P50 | **`sakiyomi` `J / Correct`** | Standard Unaligned RAG `J / Correct` (Acc, `T_reuse%`) | Prefix-Oblivious Compress `J / Correct` (Acc) | Cold Full Prefill `J / Correct` (Acc) |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| `0` | `12.5%` (`0%`/`100%`) | `0.0 / 0.0` (fail-closed) | `0.0 ms` | `11.0 J`* | `509.6 J` (`12.5%`, `0.0%`) | `567.9 J` (`12.5%`) | `554.4 J` (`12.5%`) |
-| `32` | `12.5%` (`0%`/`100%`) | `0.0 / 0.0` (`< K_min`) | `0.0 ms` | `8.5 J`* | `386.2 J` (`18.8%`, `0.0%`) | `395.1 J` (`18.8%`) | `385.7 J` (`18.8%`) |
-| `64` | `31.3%` (`21%`/`100%`) | `17.7 / 51.3` (`34.5%`) | `149.1 ms` | **`78.4 J`** | `174.9 J` (`68.8%`, `0.0%`) | `175.5 J` (`68.8%`) | `172.7 J` (`68.8%`) |
-| `128` | `75.0%` (`71%`/`100%`) | `48.9 / 132.5` (`36.9%`) | `161.9 ms` | **`130.6 J`** | `155.5 J` (`87.5%`, `5.1%`) | `153.1 J` (`87.5%`) | `157.9 J` (`87.5%`) |
-| **`256`** | **`100.0%` (`100%`/`100%`)** | **`111.4 / 249.6` (`44.6%`)** | **`168.9 ms`** | **`120.9 J`** | `145.1 J` (`100%`, `0.0%`) | `158.9 J` (`100%`) | `143.3 J` (`100%`) |
-| **`512`** | **`100.0%` (`100%`/`100%`)** | **`243.6 / 483.8` (`50.3%`)** | **`217.5 ms`** | **`132.2 J`** | `163.5 J` (`100%`, `0.0%`) | `171.4 J` (`100%`) | `168.6 J` (`100%`) |
-| **`1024`** | **`100.0%` (`100%`/`100%`)** | **`582.5 / 921.4` (`63.2%`)** | **`257.7 ms`** | **`141.3 J`** | `198.1 J` (`100%`, `0.0%`) | `201.2 J` (`100%`) | `200.2 J` (`100%`) |
-| **`2048`** | **`100.0%` (`100%`/`100%`)** | **`939.6 / 1,838.2` (`51.1%`)** | **`375.7 ms`** | **`192.8 J`** | `282.7 J` (`100%`, `0.0%`) | `284.8 J` (`100%`) | `284.4 J` (`100%`) |
-| `4096` | **`100.0%` (`100%`/`100%`)** | **`909.4 / 3,610.8` (`25.2%`)** | `761.1 ms` | **`336.1 J`** | `401.8 J` (`100%`, `1.9%`) | `414.2 J` (`100%`) | `422.1 J` (`100%`) |
-| `8192` | **`100.0%` (`100%`/`100%`)** | **`2,697.9 / 7,212.5` (`37.4%`)** | `1,356.8 ms` | **`487.8 J`** | `542.0 J` (`100%`, `25.8%`) | `571.0 J` (`100%`) | `704.6 J` (`100%`) |
-| `Full` | **`100.0%` (`100%`/`100%`)** | **`4,565.9 / 12,882.8` (`35.4%`)** | `1,914.5 ms` | `849.5 J` | `639.1 J` (`100%`, `46.3%`) | `661.3 J` (`100%`) | `1,078.7 J` (`100%`) |
-| **`auto` (Dinkelbach)** | **`100.0%` (`100%`/`100%`)** | **`140.7 / 216.6` (`65.0%`)** | **`166.4 ms`** | **`105.0 J` (Global Best — `10.28x` vs Cold Full)** | — | — | — |
+| `0` | `12.5%` (`0%`/`100%`) | `0.0 / 0.0` (fail-closed) | `0.0 ms` | `6.4 J`* | `494.4 J` (`12.5%`, `0.0%`) | `584.3 J` (`12.5%`) | `510.6 J` (`12.5%`) |
+| `32` | `12.5%` (`0%`/`100%`) | `0.0 / 0.0` (`< K_min`) | `0.0 ms` | `5.6 J`* | `364.3 J` (`14.1%`, `63.4%`) | `373.4 J` (`14.1%`) | `471.2 J` (`14.1%`) |
+| `64` | `20.3%` (`8.9%`/`100%`) | `8.7 / 23.1` (`37.8%`) | `163.2 ms` | **`68.2 J`** | `184.5 J` (`64.1%`, `5.4%`) | `184.2 J` (`67.2%`) | `184.4 J` (`64.1%`) |
+| `128` | `65.6%` (`60.7%`/`100%`) | `40.5 / 159.7` (`25.4%`) | `255.1 ms` | `161.3 J` | `157.6 J` (`87.5%`, `5.3%`) | `158.1 J` (`89.1%`) | `157.5 J` (`87.5%`) |
+| `256` | `98.4%` (`98.2%`/`100%`) | `49.2 / 291.7` (`16.9%`) | `291.6 ms` | `159.8 J` | `154.5 J` (`98.4%`, `0.0%`) | `158.5 J` (`100%`) | `152.8 J` (`98.4%`) |
+| **`512`** | **`100.0%` (`100%`/`100%`)** | **`159.2 / 509.4` (`31.2%`)** | **`321.1 ms`** | **`174.2 J`** | `171.0 J` (`98.4%`, `0.0%`) | `169.7 J` (`100%`) | `169.2 J` (`98.4%`) |
+| **`1024`** | `98.4%` (`98.2%`/`100%`) | **`359.4 / 966.4` (`37.2%`)** | **`274.4 ms`** | **`173.1 J`** | `199.1 J` (`98.4%`, `0.0%`) | `204.5 J` (`100%`) | `195.2 J` (`98.4%`) |
+| **`2048`** | **`100.0%` (`100%`/`100%`)** | **`809.8 / 1,950.6` (`41.5%`)** | **`310.2 ms`** | **`211.2 J`** | `264.4 J` (`100%`, `2.6%`) | `278.7 J` (`100%`) | `272.5 J` (`98.4%`) |
+| **`4096`** | **`100.0%` (`100%`/`100%`)** | **`2,454.3 / 3,836.0` (`64.0%`)** | **`291.9 ms`** | **`248.0 J`** | `412.9 J` (`96.9%`, `2.4%`) | `420.8 J` (`100%`) | `418.0 J` (`96.9%`) |
+| **`8192`** | **`100.0%` (`100%`/`100%`)** | **`5,408.0 / 7,611.1` (`71.1%`)** | **`293.3 ms`** | **`340.3 J`** | `686.3 J` (`100%`, `3.5%`) | `717.3 J` (`100%`) | `700.9 J` (`100%`) |
+| `Full` | **`100.0%` (`100%`/`100%`)** | `819.6 / 13,306.3` (`6.2%`) | `3,280.3 ms` | `1,265.4 J` | `1,016.3 J` (`96.9%`, `3.6%`) | `1,029.9 J` (`100%`) | `1,126.0 J` (`95.3%`) |
+| **`auto` (Dinkelbach)** | **`100.0%` (`100%`/`100%`)** | **`150.8 / 445.7` (`33.8%`)** | **`258.4 ms`** | **`152.3 J` (Global Best — `7.39x` vs Cold Full)** | — | — | — |
 
-*\*At `B=0` and `B=32 (< K_min)`, `sakiyomi` deterministically withholds answerable queries (`0` LLM calls, `0%` stale/hallucinated answers, `100%` abstention safety). `Dinkelbach auto` achieves the global minimum `105.0 J / Correct` across all pipelines and fixed budgets at `100.0%` (`16/16`) accuracy with `65.0%` physical KV+SSM reuse, and `sakiyomi v0.4.0` beats all three baselines in `Joules / Correct` across every fixed budget from `B=64` through `B=8192`.*
+*\*At `B=0` and `B=32 (< K_min)`, `sakiyomi` deterministically withholds answerable queries (`0` LLM calls, `0.0%` stale contamination across all budgets, `100%` abstention safety). Across 2,880 evaluations and 1,000 session-cluster paired bootstrap resamples:*
+- **`Dinkelbach auto` (`152.3 J`, `64/64 = 100.0%`)** achieves the global minimum `Joules / Correct` across all pipelines and viable budgets — **`7.39x` better than `Cold Full Prefill` (95% CI: `[6.54x, 8.20x]`, `+4.69%` higher accuracy, `97.1%–98.2%` fewer prefilled tokens)** and **`6.67x` better than `Standard Unaligned RAG Full` (95% CI: `[5.80x, 7.56x]`, `+3.12%` higher accuracy)**.
+- **Multi-Tenant `2k–8k` KV Reuse Advantage**: Under concurrent 4-tenant interleaving + 8-session LRU slot rotation, `sakiyomi` achieves **`1.25x` lower JCA at `B=2048` (95% CI: `[1.09x, 1.45x]`)**, **`1.67x` lower JCA + `+3.12%` higher accuracy at `B=4096` (`64.0%` KV reuse, `291.9 ms` TTFT)**, and **`2.02x` lower JCA at `B=8192` (`71.1%` KV reuse, `293.3 ms` TTFT; 95% CI: `[1.67x, 2.53x]` vs Standard RAG and `[1.67x, 2.57x]` vs Cold Prefill)**.
 
 ### 2. Physical GPU VRAM (`-ngl 99`) `--slot-save-path` Snapshot Restore & Hybrid-SSM Think-Time Pre-Warm (`RTX 3090`)
 
 - **Physical PCIe/NVMe -> GPU VRAM KV Tensor Restore (`sakiyomi prefetch --snapshot` after full dual-slot `action=erase`)**:
-  - `422` tokens (`107.5 MiB` `q8_0` KV): **`72.0 ms`** restore vs. `121.0 ms` cold prefill (**`1.68x` speedup**, `12.54 Gbps`, `post_restore_verified_cache_n = 422 / 422`).
-  - `1,766` tokens (`180.1 MiB` `q8_0` KV): **`166.5 ms`** restore vs. `321.2 ms` cold prefill (**`1.93x` speedup**, `9.07 Gbps`, `post_restore_verified_cache_n = 1,766 / 1,766`).
-  - `3,609` tokens (`210.8 MiB` `q8_0` KV): **`172.7 ms`** restore vs. `560.8 ms` cold prefill (**`3.25x` speedup**, `10.24 Gbps`, `post_restore_verified_cache_n = 3,609 / 3,609`).
+  - `422` tokens (`107.5 MiB` `q8_0` KV): **`70.1 ms`** restore vs. `325.9 ms` cold prefill (**`4.65x` speedup**, `12.87 Gbps`, `post_restore_verified_cache_n = 422 / 422`).
+  - `1,766` tokens (`180.1 MiB` `q8_0` KV): **`167.2 ms`** restore vs. `594.6 ms` cold prefill (**`3.56x` speedup**, `9.04 Gbps`, `post_restore_verified_cache_n = 1,766 / 1,766`).
+  - `3,609` tokens (`210.8 MiB` `q8_0` KV): **`172.9 ms`** restore vs. `1,101.0 ms` cold prefill (**`6.37x` speedup**, `10.23 Gbps`, `post_restore_verified_cache_n = 3,609 / 3,609`).
 - **Hybrid Recurrent SSM (`Gated-DeltaNet`) BPE-Exact Zone-A Inter-Turn Pre-Warm**:
-  - Pre-warming `ZoneA + "\n[QUERY]\n"` with `n_predict=0` achieves **`97.0%–99.4%` physical KV+SSM reuse** and **`2.41x` (`251.9 -> 104.6 ms` @ `700 tok`), `4.83x` (`449.3 -> 93.0 ms` @ `1,921 tok`), and `8.65x` (`867.5 -> 100.3 ms` @ `3,757 tok`) foreground TTFT speedups**.
+  - Pre-warming `ZoneA + "\n[QUERY]\n"` with `n_predict=0` achieves **`97.0%–99.4%` physical KV+SSM reuse** and **`2.88x` (`277.3 -> 96.2 ms` @ `700 tok`), `5.17x` (`453.3 -> 87.7 ms` @ `1,921 tok`), and `10.82x` (`874.8 -> 80.8 ms` @ `3,757 tok`) foreground TTFT speedups**.
 
-### 3. Unified-Memory ARM64 Workstation (`Linux aarch64`, 128 GB Unified LPDDR5X, MLA 262k Context, Continuous `100 ms` Power Sampling)
+### 3. Unified-Memory ARM64 Workstation (`Linux aarch64`, 128 GB Unified LPDDR5X, MLA 262k Context — 24 Queries × 12 Sweeps = 288 Live Evaluations)
 
 | Budget | Accuracy (`Ans`/`Abs`) | Avg `T_total` | Avg `T_reuse` | TTFT P50 | Avg Board Power | **`Joules / Correct`** |
 |---:|---:|---:|---:|---:|---:|---:|
-| `64` | `37.5%` (`29%`/`100%`) | `54.2` | `0.0` | `1,014.7 ms` | `48.6 W` | `65.4 J` |
-| `128` | `87.5%` (`86%`/`100%`) | `144.8` | `0.0` | `1,073.8 ms` | `51.8 W` | `72.2 J` |
-| **`256`** | **`100.0%` (`100%`/`100%`)** | **`223.1`** | `0.0` | **`1,280.2 ms`** | **`51.7 W`** | **`93.7 J` (`22.5x` reduction vs `Full`)** |
-| **`512`** | **`100.0%` (`100%`/`100%`)** | **`468.9`** | **`34.8` (`7.4%`)** | **`1,949.5 ms`** | **`52.9 W`** | **`126.9 J` (`16.6x` reduction vs `Full`)** |
-| **`1024`** | **`100.0%` (`100%`/`100%`)** | **`898.9`** | **`199.2` (`22.2%`)** | **`3,670.6 ms`** | `54.9 W` | **`185.2 J`** |
-| **`2048`** | **`100.0%` (`100%`/`100%`)** | **`1,834.4`** | **`601.5` (`32.8%`)** | **`7,356.1 ms`** | `57.6 W` | **`296.8 J`** |
-| **`4096`** | **`100.0%` (`100%`/`100%`)** | **`3,616.5`** | **`1,368.9` (`37.9%`)** | `14,060.5 ms` | `59.6 W` | **`522.1 J`** |
-| **`8192`** | **`100.0%` (`100%`/`100%`)** | **`7,204.6`** | **`1,923.1` (`26.7%`)** | `28,427.1 ms` | `62.3 W` | **`1,226.6 J`** |
-| `Full` | **`100.0%` (`100%`/`100%`)** | `11,456.4` | **`2,650.9` (`23.1%`)** | `42,355.2 ms` | `64.3 W` | `2,106.7 J` |
-| **`auto` (Dinkelbach)** | **`100.0%` (`100%`/`100%`)** | **`201.9`** | `0.0` | **`1,231.4 ms`** | `56.5 W` | **`96.6 J` (`21.8x` vs Warm Full / `28.2x` vs Cold Full)** |
+| `0` | `12.5%` (`0%`/`100%`) | `0.0` | `0.0` | `0.0 ms` | `53.3 W` | `2.2 J`* |
+| `32` | `12.5%` (`0%`/`100%`) | `0.0` | `0.0` | `0.0 ms` | `45.4 W` | `1.9 J`* |
+| `64` | `16.7%` (`4.8%`/`100%`) | `25.2` | `0.0` | `1,081.7 ms` | `50.8 W` | `77.9 J` |
+| `128` | `62.5%` (`57.1%`/`100%`) | `150.6` | `0.0` | `1,129.7 ms` | `54.7 W` | `113.6 J` |
+| `256` | `95.8%` (`95.2%`/`100%`) | `274.5` | `0.0` | `1,471.9 ms` | `54.8 W` | `117.6 J` |
+| **`512`** | **`100.0%` (`100%`/`100%`)** | **`491.8`** | **`50.9` (`10.3%`)** | **`2,223.6 ms`** | **`42.9 W`** | **`150.4 J` (`21.3x` reduction vs `Full`)** |
+| **`1024`** | **`100.0%` (`100%`/`100%`)** | **`952.1`** | **`221.6` (`23.3%`)** | **`4,065.9 ms`** | `40.8 W` | **`212.0 J`** |
+| **`2048`** | **`100.0%` (`100%`/`100%`)** | **`1,934.8`** | **`201.6` (`10.4%`)** | **`7,682.4 ms`** | `55.1 W` | **`405.7 J`** |
+| **`4096`** | **`100.0%` (`100%`/`100%`)** | **`3,800.4`** | **`914.1` (`24.1%`)** | `14,452.5 ms` | `60.3 W` | **`674.0 J`** |
+| **`8192`** | **`100.0%` (`100%`/`100%`)** | **`7,560.1`** | **`1,935.1` (`25.6%`)** | `29,170.5 ms` | `62.9 W` | **`1,337.1 J`** |
+| `Full` | `87.5%` (`85.7%`/`100%`) | `11,093.2` | `0.0` (`0.0%`) | `51,928.1 ms` | `64.0 W` | `3,203.0 J` (Lost-in-the-Middle dilution) |
+| **`auto` (Dinkelbach)** | **`100.0%` (`100%`/`100%`)** | **`421.5`** | **`36.3` (`8.6%`)** | **`1,786.3 ms`** | **`51.6 W`** | **`121.7 J` (`26.32x` vs `Full` / `-19.1%` vs `B=512`)** |
+
+*\*On the 24-query 8-domain suite, fixed `B=256` misses 2-hop exception closure (`23/24 = 95.8%`) while fixed `Full` (`11.1k` tokens) suffers real Lost-in-the-Middle degradation (`21/24 = 87.5%`, `3,203.0 J`). `Dinkelbach auto` adaptively expands budgets only on multi-hop/exception queries, achieving **`24/24 = 100.0%` accuracy at `121.7 J / Correct` (`26.32x` lower energy and `29.1x` faster TTFT than `Full`, and `19.1%` lower energy than the cheapest `100%`-accurate fixed budget `B=512`)**.*
 
 ---
 
@@ -167,32 +173,32 @@ Evaluated under a strict apples-to-apples fairness protocol on a **148-fact / 29
 
 **`sakiyomi`（先読み）** は、外部依存ゼロの Go 1.26 単一静的バイナリ（`CGO_ENABLED=0`、MITライセンス）として、**ゼロコピー高速検索・二時制長期記憶・キャッシュ親和型コンテキスト圧縮・3階層KVキャッシュ制御・推論消費ジュール**を一体最適化するエンジンです。
 
-### 主要機能（`v0.4.0`）
+### 主要機能（`v0.4.1`）
 
 1. **3階層KVキャッシュ管理と単調エポック隔離状態機械（`kvtier`）**:
    - `L0_VRAM`（GPU推論スロット）、`L1_DRAM`（ホストRAMブロック／スナップショット領域）、`L2_NVME`（重複 `fsync` 排除・ロック外一時書込済みの `CRC32` + `SHA-256` + モデル/テンプレート/量子化/スコープ `ExecutionSalt` 付き `.skkv` 永続ストア）を一元管理します。
-   - アトミックな空きスロット確保（`ClaimIdleStagingSlot`）と単調増加 `epoch` リース（`ABSENT -> STAGING(epoch) -> READY(epoch)` または `QUARANTINED`）により、非同期復元時のTOCTOU競合と遅延コールバック汚染を遮断します。
+   - アトミックな空きスロット確保（`ClaimIdleStagingSlot`）と単調増加 `epoch` リース（`ABSENT -> STAGING(epoch) -> READY(epoch)` または `QUARANTINED`）、および `Slot 0` を含む全スロット公平な4ウェイ `(UpdatedAtUnixMs, Epoch)` LRU退避により、多セッション巡回時の縮退と非同期復元時のTOCTOU競合を遮断します。
    - 定常状態でも走査汚染に強い **`S3-FIFO`** と **後順走査による厳密な祖先閉包木構造ナップサック動的計画法（Tree-Knapsack DP）** を統合し、親子ノードの節約量二重計上や `L0` 常駐中の `L1` 重複コピー過大評価を排除します。
 2. **世代管理ゼロコピー `mmap` 索引（`SKIDX002`）とAllen区間分割二時制記憶（`store`）**:
-   - OSカーネルファイルロック（Windows `LockFileEx` / POSIX `flock`）と世代番号付き不変 `mmap` セグメントにより、並列更新中も安全に動作する **Binary Fuse 8** フィルタ＋**Elias-Fano** 圧縮ポスティング＋`L0/L1/L2` 所在ボーナス連動 **Block-Max WAND**（日英・コード識別子対応 `BM25F`、全件走査との top-k 乖離 `0`、`stdio-rpc` 往復平均 `0.80 ms`）を提供します。
-   - 完全なAllen区間分割（左右残余区間の自動生成）による不変 `RevisionDigest` 二時制台帳、1ホップ連想グラフ展開、および推移的必須例外が権限外スコープに存在する場合のフェイルクローズ保留（`Closure(S) ⊆ S`）を保証します。
-3. **需要スライス遅延トークン化・二相Zone-A編成・パレート枝刈り Dinkelbach 最適化（`planner`）**:
-   - `/apply-template` と整数トークン配列 `/completion` による統一トークン空間上で、正効用スライスのみを先行トークン化する需要スライス型 `PreparedFormatCache`（メモリ内レジデンシ順序評価で追加 `/tokenize` RPC ゼロ）と、多シャード時に共有クラスタ正規順序を先頭・対象エンティティを `[QUERY]` 直前（Recency末尾）へ配置する二相編成により、**異エンティティ間のKVプレフィックス共有と長文脈 Lost-in-the-Middle 回避**を同時に達成します。
-   - 共通システム定型文のみの一致による `Slot 0` へのトラフィック縮退を防ぐ **定型文減算型マルチスロットLCPルーティング** と、正効用証拠の充足時点で支配される高予算ノイズ評価を打ち切る **パレート早期枝刈り付き11段階予算 Dinkelbach 法** により **`Joules per Correct Answer`** を大域最小化します。
+   - OSカーネルファイルロック（Windows `LockFileEx` / POSIX `flock`）と世代番号付き不変 `mmap` セグメントにより、並列更新中も安全に動作する **Binary Fuse 8** フィルタ＋**Elias-Fano** 圧縮ポスティング＋`L0/L1/L2` 所在ボーナス連動 **Block-Max WAND**（日英・コード識別子対応 `BM25F`、全件走査との top-k 乖離 `0`、625事実コーパスでの `stdio-rpc` 往復平均 `1.44 ms`）を提供します。
+   - 完全なAllen区間分割（左右残余区間の自動生成）による不変 `RevisionDigest` 二時制台帳、伝播スコア（`EffectiveScores`）付き1ホップ連想グラフ展開、および2ホップ以上の推移的必須例外が権限外スコープに存在する場合のフェイルクローズ保留（`Closure(S) ⊆ S`）を保証します。
+3. **需要スライス遅延トークン化・クラスタ基準二相Zone-A編成・パレート枝刈り Dinkelbach 最適化（`planner`）**:
+   - `/apply-template` と整数トークン配列 `/completion` による統一トークン空間上で、正効用スライスのみを先行トークン化する需要スライス型 `PreparedFormatCache`（メモリ内レジデンシ順序評価で追加 `/tokenize` RPC ゼロ）と、非コアクラスタ基準スコア（`clusterRefSc`）による3帯域分離＋二相編成（共有クラスタ正規順序を先頭、対象エンティティを `[QUERY]` 直前のRecency末尾へ配置）により、**異エンティティ間の高いKVプレフィックス共有と長文脈 Lost-in-the-Middle 回避**を同時に達成します。
+   - 共通システム定型文のみの一致による `Slot 0` へのトラフィック縮退を防ぐ **定型文減算型マルチスロット自律LCPルーティング（スロットヒント不要）** と、正効用証拠の充足時点で支配される高予算ノイズ評価を打ち切る **パレート早期枝刈り付き11段階予算 Dinkelbach 法** により **`Joules per Correct Answer`** を大域最小化します。
 4. **検索並列の非同期KVプリフェッチ・Turn-1 Hybrid-SSM境界シード・差分無効化（`prefetch`, `delta`, `connector`）**:
-   - CPU検索と並行する `SpeculateAsync` および Hybrid Recurrent SSM 向けの自己ヒット除外会計付き Turn-1 `n_predict=0` Zone-A境界チェックポイント確立（`HasUsableCheckpoint` で冗長再シードを抑止）を実行し、統合メモリ（UMA）デコード稼働中は帯域競合を自動抑止します。
+   - CPU検索と並行する `SpeculateAsync` および Hybrid Recurrent SSM 向けの自己ヒット除外会計付き Turn-1 `n_predict=0` Zone-A境界チェックポイント確立（`88..12,000` tok 対応、`HasUsableCheckpoint` で冗長再シードを抑止）を実行し、統合メモリ（UMA）デコード稼働中は帯域競合を自動抑止します。
    - 知識更新時は **Salsa型早期打ち切り** に加え、末尾 `[QUERY]` スパンの意味遮蔽（Semantic Shadowing）検知・下流推論距離 `250` トークン境界・Hybrid Recurrent SSM 接合禁止ゲートに基づき安全にブロック分岐を切り詰めます。
 
 ---
 
-## 実機ベンチマーク結果サマリ（`v0.4.0` 公平比較プロトコル）
+## 実機ベンチマーク結果サマリ（`v0.4.1` 拡張3,168評価・公平比較プロトコル）
 
-- **RTX 3090（24 GB PCIe 4.0、4スロット、コールド先行 `auto` 計測・全スロット予算間フラッシュ・ベースライン事前トークナイズ済）**:
-  - `B=256`〜`Full` および `Dinkelbach auto` の全8領域すべてで **`100.0%`（16/16）正答・旧値汚染 `0.0%`** を達成し、**`Dinkelbach auto` が実KV+SSM再利用 `65.0%`（`140.7 / 216.6 tok`）・TTFT P50 `166.4 ms` にて全パイプライン・全予算最小の `105.0 J/correct`**（Cold Full `1,078.7 J/correct` 比 **`10.28倍` 省エネ**、固定予算最良 `B=256` `120.9 J/correct` すら下回る大域最小値）を達成しました。さらに `B=64`〜`B=8192` の全固定予算で非整列標準RAG・Prefix非考慮圧縮・Cold Fullのすべてを `Joules/Correct` で圧倒しています（`B=1024` で実KV再利用 **`63.2%`・`141.3 J` vs 標準RAG `198.1 J`**）。
-  - 実GPU VRAM（`-ngl 99 --slot-save-path`）での両スロット消去後 `sakiyomi prefetch --snapshot` 物理復元にて、`3,609 tok`（`210.8 MiB`）を **`172.7 ms`** で復元（Cold Prefill `560.8 ms` 比 **`3.25倍高速化`**、復元後 `cache_n = 3,609 / 3,609`）。
-  - Hybrid Recurrent SSM（`Gated-DeltaNet`）モデルに対するターン間 `ZoneA + "\n[QUERY]\n"` `n_predict=0` 先読みにて、**`97.0%〜99.4%` の実KV+SSM再利用**と **`2.41倍〜8.65倍` の前面TTFT高速化**（`3,757 tok` 時 `867.5 ms -> 100.3 ms`）を実証。
-- **統合メモリ ARM64 ワークステーション（`Linux aarch64`、128 GB Unified LPDDR5X、MLA 262k文脈、`100 ms` 連続電力積分）**:
-  - ネイティブ `linux/arm64` バイナリで内蔵10反証スイート全通過（`10/10`）、**`B=256`〜`Full` および `Dinkelbach auto` の全8領域すべてで `100.0%`（8/8）正答・旧値汚染 `0.0%`** を達成（`B=256` で **`93.7 J/correct`**、`Dinkelbach auto` で **`96.6 J/correct`・TTFT P50 `1,231.4 ms`**、`B=4096` でも実KV再利用 **`37.9%`** により `522.1 J/correct` を達成）。
+- **RTX 3090（24 GB PCIe 4.0、4スロット、8ドメイン625事実・64問×45スイープ＝2,880実機評価、1,000回セッション層化ブートストラップ95%信頼区間）**:
+  - ベースライン側にオラクル4スロットヒントを与える一方、`sakiyomi` は**スロットヒント一切なしの自律ルーティング**で2ウェーブの4並列テナント交互クエリ（`Wave A: S1..S4 × 8`, `Wave B: S5..S8 × 8`）を処理し、**`Dinkelbach auto` で `100.0%`（64/64）正答・旧値汚染 `0.0%`・KV再利用 `33.8%`・TTFT P50 `258.4 ms` にて全方式・全有効予算最小の `152.3 J/correct`** を達成（Cold Full `1,126.0 J` / `95.3%` 比 **`7.39倍` 省エネ［95% CI: `6.54x〜8.20x`］・`+4.69%` 精度向上**、標準非整列RAG Full `1,016.3 J` / `96.9%` 比 **`6.67倍` 省エネ［95% CI: `5.80x〜7.56x`］**）。
+  - `2k〜8k` 長文脈マルチテナント環境でも、`B=2048` で **`211.2 J`（標準RAG比 `1.25倍` 省エネ［95% CI: `1.09x〜1.45x`］）**、`B=4096` で **KV再利用 `64.0%`・TTFT P50 `291.9 ms`・`248.0 J`（標準RAG `412.9 J` / `96.9%` 比 `1.67倍` 省エネ＋精度向上）**、`B=8192` で **KV再利用 `71.1%`・TTFT P50 `293.3 ms`・`340.3 J`（標準RAG `686.3 J` 比 `2.02倍` 省エネ［95% CI: `1.67x〜2.53x`］）** を実証しました。
+  - 実GPU VRAM（`-ngl 99 --slot-save-path`）での両スロット消去後 `sakiyomi prefetch --snapshot` 物理復元にて、`3,609 tok`（`210.8 MiB`）を **`172.9 ms`** で復元（Cold Prefill `1,101.0 ms` 比 **`6.37倍高速化`**、復元後 `cache_n = 3,609 / 3,609`）。Hybrid Recurrent SSM ターン間 `n_predict=0` 先読みでも **`97.0%〜99.4%` の実KV+SSM再利用**と **`2.88倍〜10.82倍` の前面TTFT高速化**（`3,757 tok` 時 `874.8 ms -> 80.8 ms`）を確認。
+- **統合メモリ ARM64 ワークステーション（`Linux aarch64`、128 GB Unified LPDDR5X、MLA 262k文脈、24問×12予算＝288実機評価）**:
+  - ネイティブ `linux/arm64` バイナリで内蔵10反証スイート全通過（`10/10`）。固定 `B=256` が2ホップ例外で `95.8%`（23/24）、固定 `Full`（`11.1k` tok）が Lost-in-the-Middle 希釈で `87.5%`（21/24・`3,203.0 J/correct`）へ低下する中、**`Dinkelbach auto` は全問正解 `100.0%`（24/24）・旧値汚染 `0.0%`・`121.7 J/correct`（`Full` 比 `26.32倍` 省エネ・TTFT `29.1倍` 高速、100%正答の最小固定予算 `B=512` `150.4 J` 比でも `-19.1%` 省エネ）** を達成しました。
 
 ---
 

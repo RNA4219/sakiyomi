@@ -114,8 +114,8 @@ func OptimizeDinkelbachJCA(
 			if rankIdx < dslUpTo && rankIdx < len(dslLens) {
 				coreTokNeed += dslLens[rankIdx]
 			}
-		} else if rel >= 0.32 && rankIdx < 5 {
-			u = 0.05 * math.Pow(rel, 2.0) / math.Pow(1.0+1.00*float64(rankIdx), 1.80)
+		} else if rel >= 0.30 && rankIdx < 8 {
+			u = 0.08 * math.Pow(rel, 1.8) / math.Pow(1.0+0.60*float64(rankIdx), 1.35)
 		} else {
 			u = 0.0
 		}
@@ -371,7 +371,9 @@ func OptimizeDinkelbachJCA(
 			}
 			if len(leadSupp) >= 2 {
 				anchorN := len(leadSupp)
-				if anchorN >= 3 {
+				if anchorN >= 6 {
+					anchorN = len(leadSupp) - 2
+				} else if anchorN >= 3 {
 					anchorN = len(leadSupp) - 1
 				}
 				zoneAWrapped = prep.Envelope.WrapPrefix(RenderZoneAPrefixOnly(leadSupp[:anchorN], r.fmt))

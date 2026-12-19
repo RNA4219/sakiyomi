@@ -396,9 +396,10 @@ func (l *MemoryLedger) Ingest(rec FactRecord) (added FactRecord, renderMutated b
 
 // ClosureResult holds the dependency-closed, scope-safe evidence bundle and associative expansion notes.
 type ClosureResult struct {
-	Selected         []FactRecord `json:"selected"`
-	WithheldBaseIDs  []string     `json:"withheld_base_ids,omitempty"`
-	AssociativeAdded []string     `json:"associative_added,omitempty"`
+	Selected         []FactRecord       `json:"selected"`
+	WithheldBaseIDs  []string           `json:"withheld_base_ids,omitempty"`
+	AssociativeAdded []string           `json:"associative_added,omitempty"`
+	EffectiveScores  map[string]float64 `json:"effective_scores,omitempty"`
 }
 
 // ExpandClosureAndAssociative enforces strict transitive exception/dependency closure `Closure(S) <= S`
@@ -627,8 +628,13 @@ func (l *MemoryLedger) ExpandClosureAndAssociative(
 	})
 
 	out := make([]FactRecord, 0, len(indices))
+	effScores := make(map[string]float64, len(indices))
 	for _, idx := range indices {
-		out = append(out, l.Records[idx])
+		rec := l.Records[idx]
+		out = append(out, rec)
+		if sc := scores[idx]; sc > effScores[rec.RevisionDigest] {
+			effScores[rec.RevisionDigest] = sc
+		}
 	}
 	withheld := make([]string, 0, len(withheldSet))
 	for id := range withheldSet {
@@ -646,5 +652,6 @@ func (l *MemoryLedger) ExpandClosureAndAssociative(
 		Selected:         out,
 		WithheldBaseIDs:  withheld,
 		AssociativeAdded: assocAdded,
+		EffectiveScores:  effScores,
 	}
 }

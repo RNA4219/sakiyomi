@@ -1021,22 +1021,32 @@ func (m *Manager) MatchBestPrefix(salt ExecutionSalt, tokens []int32) ResidencyM
 			res.BestL0SlotEpoch = sl.Epoch
 		}
 	}
-	oldestTs := int64(^uint64(0) >> 1)
-	minTok := int(^uint(0) >> 1)
+	oldestTsAll := int64(^uint64(0) >> 1)
+	oldestEpochAll := uint64(^uint64(0))
+	oldestTsNonBest := int64(^uint64(0) >> 1)
+	oldestEpochNonBest := uint64(^uint64(0))
+	idleNonBest := -1
 	for _, sl := range m.slots {
 		if sl.State != StateReady || sl.PendingErase {
 			continue
 		}
+		if sl.UpdatedAtUnixMs < oldestTsAll || (sl.UpdatedAtUnixMs == oldestTsAll && sl.Epoch < oldestEpochAll) {
+			oldestTsAll = sl.UpdatedAtUnixMs
+			oldestEpochAll = sl.Epoch
+			res.LRUEvictSlotID = sl.SlotID
+		}
 		if sl.SlotID != res.BestL0SlotID {
-			if sl.UpdatedAtUnixMs < oldestTs || (sl.UpdatedAtUnixMs == oldestTs && len(sl.Tokens) < minTok) {
-				oldestTs = sl.UpdatedAtUnixMs
-				minTok = len(sl.Tokens)
-				res.LRUEvictSlotID = sl.SlotID
+			if sl.UpdatedAtUnixMs < oldestTsNonBest || (sl.UpdatedAtUnixMs == oldestTsNonBest && sl.Epoch < oldestEpochNonBest) {
+				oldestTsNonBest = sl.UpdatedAtUnixMs
+				oldestEpochNonBest = sl.Epoch
+				idleNonBest = sl.SlotID
 			}
 		}
 	}
 	if res.IdleSlotID == -1 {
-		if res.LRUEvictSlotID >= 0 {
+		if idleNonBest >= 0 {
+			res.IdleSlotID = idleNonBest
+		} else if res.LRUEvictSlotID >= 0 {
 			res.IdleSlotID = res.LRUEvictSlotID
 		}
 	}

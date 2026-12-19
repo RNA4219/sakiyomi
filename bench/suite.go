@@ -981,9 +981,45 @@ func suiteDinkelbachParetoPruningAndClusterPrefix() (map[string]any, error) {
 			idxShard, idxCore, idxQuery)
 	}
 
+	// 3. Verify 8-session full 4-way LRU slot replacement (ensuring Slot 0 is never pinned immortal when all 4 slots are READY)
+	//    AND 1-hop unnamed associative EffectiveScores propagation!
+	mgrLRU, _ := kvtier.NewManager(kvtier.ManagerConfig{NumVRAMSlots: 4, BlockSize: 16})
+	seenEvictedSlots := make(map[int]bool)
+	for sIdx := 0; sIdx < 8; sIdx++ {
+		recS := store.FactRecord{
+			FactID:     fmt.Sprintf("sess-fact-%d", sIdx),
+			Entity:     fmt.Sprintf("DistinctSessionTopic%d", sIdx),
+			Attribute:  "EndpointPort",
+			Value:      fmt.Sprintf("%d", 9000+sIdx),
+			Body:       fmt.Sprintf("Independent topic %d session evidence block", sIdx),
+			Scope:      "public",
+			ValidFrom:  100,
+			Volatility: 0.10,
+		}
+		recS.ComputeRevisionDigest()
+		plS, sErr := planner.OptimizeDinkelbachJCA(
+			ctx, rt, mgrLRU, spec, hw, salt,
+			[]store.FactRecord{recS}, map[string]float64{recS.RevisionDigest: 16.0},
+			fmt.Sprintf("What is EndpointPort of DistinctSessionTopic%d?", sIdx),
+			[]int{256}, planner.FormatAuto, 24, false, false,
+		)
+		if sErr != nil {
+			return nil, sErr
+		}
+		if sIdx >= 4 {
+			seenEvictedSlots[plS.Optimal.TargetSlotID] = true
+		}
+		epS, _ := mgrLRU.BeginSlotStaging(plS.Optimal.TargetSlotID)
+		_ = mgrLRU.CommitSlotReady(plS.Optimal.TargetSlotID, epS, salt, plS.Optimal.PromptTokens, "", plS.Optimal.AdmittedFactDigests)
+	}
+	if len(seenEvictedSlots) != 4 || !seenEvictedSlots[0] {
+		return nil, fmt.Errorf("expected 8 sessions over 4 slots to rotate across all 4 slots including Slot 0, got %v", seenEvictedSlots)
+	}
+
 	return map[string]any{
 		"pareto_auto_tokenize_calls":    rt.TokenizeCalls,
 		"cross_entity_reused_kv_tokens": pl2.Optimal.ReusableKVTokens,
 		"recency_tail_core_verified":    true,
+		"eight_session_lru_slots":       len(seenEvictedSlots),
 	}, nil
 }
