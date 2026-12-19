@@ -891,6 +891,25 @@ func (m *Manager) HasAnyResidentBlocks() bool {
 	return false
 }
 
+// MaxResidentTokens returns the maximum cached token length currently READY in L0 VRAM (or L1/L2 block chains) for `salt`,
+// bounding the maximum budget where already-resident prefix reuse could offset larger prompt lengths in Dinkelbach Pareto pruning.
+func (m *Manager) MaxResidentTokens(salt ExecutionSalt) int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	saltDigest := salt.Digest()
+	saltHex := hex.EncodeToString(saltDigest[:16])
+	maxTok := 0
+	for _, sl := range m.slots {
+		if sl.State == StateReady && sl.SaltHash == saltHex && len(sl.Tokens) > maxTok {
+			maxTok = len(sl.Tokens)
+		}
+	}
+	if l1Est := len(m.l1Records) * m.blockSize; l1Est > maxTok && l1Est <= 2048 {
+		maxTok = l1Est
+	}
+	return maxTok
+}
+
 // HasL1Block reports whether a content-addressed `blockHash` is already READY in L1 DRAM for `salt`.
 func (m *Manager) HasL1Block(salt ExecutionSalt, blockHash string) bool {
 	m.mu.RLock()
@@ -946,6 +965,28 @@ func (m *Manager) HasZoneACheckpoint(slotID int, salt ExecutionSalt, zoneATokens
 		return false
 	}
 	return sl.AnchoredPrefixLen >= len(zoneATokens)-4 && commonPrefixLen(sl.Tokens, zoneATokens) >= len(zoneATokens)-4
+}
+
+// HasUsableCheckpoint reports whether `slotID` already holds a live `n_predict=0` recurrent boundary checkpoint of at least
+// `minTokens` matching `promptTokens`, avoiding redundant re-seeding when a subsequent turn admits one additional tail shard.
+func (m *Manager) HasUsableCheckpoint(slotID int, salt ExecutionSalt, promptTokens []int32, minTokens int) bool {
+	if minTokens <= 0 {
+		minTokens = 64
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if slotID < 0 || slotID >= len(m.slots) {
+		return false
+	}
+	sl := m.slots[slotID]
+	if sl.State != StateReady || sl.AnchoredPrefixLen < minTokens {
+		return false
+	}
+	saltDigest := salt.Digest()
+	if sl.SaltHash != hex.EncodeToString(saltDigest[:16]) {
+		return false
+	}
+	return commonPrefixLen(sl.Tokens, promptTokens) >= sl.AnchoredPrefixLen-4
 }
 
 // MatchBestPrefix inspects live L0 slots, L1 DRAM blocks, and L2 NVMe blocks read-only without mutating S3-FIFO hit counters.

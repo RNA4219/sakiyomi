@@ -398,53 +398,81 @@ func RenderTwoZonePrompt(zoneA, zoneB []EquivalenceGroup, query string, format R
 // PreparedFormatCache pre-tokenizes EquivalenceGroups concurrently (`O(G)` total `/tokenize` calls with in-memory token reuse),
 // eliminating sequential HTTP `/tokenize` waterfalls and cross-turn format-switching KV invalidation.
 type PreparedFormatCache struct {
-	mu                 sync.Mutex
-	Envelope           connector.ChatEnvelope
-	BasePrompt         string
-	BaseTokens         []int32
-	RankedGroups       []EquivalenceGroup
-	MaxSeedScore       float64
-	CoreEntitySet      map[string]bool
-	GroupTokLen        map[RenderFormat][]int
-	GroupBodyByKey     map[RenderFormat]map[string][]int32
-	HeaderOverhead     map[RenderFormat]int
-	HeaderPrefixTokens map[RenderFormat][]int32
+	mu                   sync.Mutex
+	Envelope             connector.ChatEnvelope
+	BasePrompt           string
+	BaseTokens           []int32
+	RankedGroups         []EquivalenceGroup
+	MaxSeedScore         float64
+	CoreEntitySet        map[string]bool
+	PositiveUtilityLimit int
+	TokenizedUpTo        map[RenderFormat]int
+	GroupTokLen          map[RenderFormat][]int
+	GroupBodyByKey       map[RenderFormat]map[string][]int32
+	HeaderOverhead       map[RenderFormat]int
+	HeaderPrefixTokens   map[RenderFormat][]int32
 }
 
-func populateFormatTokensConcurrent(
+func populateFormatTokensUpTo(
 	ctx context.Context,
 	rt connector.Runtime,
 	cache *PreparedFormatCache,
 	f RenderFormat,
+	limit int,
 ) error {
+	n := len(cache.RankedGroups)
+	if limit < 0 || limit > n {
+		limit = n
+	}
 	cache.mu.Lock()
-	if _, ok := cache.GroupTokLen[f]; ok {
+	prevUpTo := cache.TokenizedUpTo[f]
+	_, haveHeader := cache.HeaderOverhead[f]
+	if haveHeader && prevUpTo >= limit {
 		cache.mu.Unlock()
 		return nil
 	}
 	cache.mu.Unlock()
 
-	hStr := "[ZONE_A:CANONICAL_PREFIX]\n"
-	if f == FormatHeaderTSV {
-		hStr = "id\tentity\tattr\tpol\tvalue\tvalid\texc_of\trev\tnote\n[ZONE_A:CANONICAL_PREFIX]\n"
-	}
-	hToks, hErr := rt.Tokenize(ctx, hStr, false)
-	if hErr != nil {
-		return hErr
-	}
-	hdrPrefToks, hpErr := rt.Tokenize(ctx, cache.Envelope.WrapPrefix(hStr), true)
-	if hpErr != nil {
-		return hpErr
+	var hToks, hdrPrefToks []int32
+	if !haveHeader {
+		hStr := "[ZONE_A:CANONICAL_PREFIX]\n"
+		if f == FormatHeaderTSV {
+			hStr = "id\tentity\tattr\tpol\tvalue\tvalid\texc_of\trev\tnote\n[ZONE_A:CANONICAL_PREFIX]\n"
+		}
+		var hErr error
+		hToks, hErr = rt.Tokenize(ctx, hStr, false)
+		if hErr != nil {
+			return hErr
+		}
+		var hpErr error
+		hdrPrefToks, hpErr = rt.Tokenize(ctx, cache.Envelope.WrapPrefix(hStr), true)
+		if hpErr != nil {
+			return hpErr
+		}
 	}
 
-	n := len(cache.RankedGroups)
-	arr := make([]int, n)
-	tokSlices := make([][]int32, n)
+	cache.mu.Lock()
+	if _, ok := cache.HeaderOverhead[f]; !ok && len(hToks) > 0 {
+		cache.HeaderOverhead[f] = len(hToks)
+		cache.HeaderPrefixTokens[f] = hdrPrefToks
+		cache.GroupTokLen[f] = make([]int, n)
+		cache.GroupBodyByKey[f] = make(map[string][]int32, n)
+	}
+	startIdx := cache.TokenizedUpTo[f]
+	if startIdx >= limit {
+		cache.mu.Unlock()
+		return nil
+	}
+	cache.mu.Unlock()
 
-	// Bounded 8-worker concurrent tokenization over HTTP keep-alive + in-process tokenCache.
+	count := limit - startIdx
+	sliceLens := make([]int, count)
+	sliceToks := make([][]int32, count)
+
+	// Bounded 8-worker concurrent tokenization ONLY over the demand slice [startIdx : limit).
 	const workers = 8
-	jobs := make(chan int, n)
-	for i := 0; i < n; i++ {
+	jobs := make(chan int, count)
+	for i := 0; i < count; i++ {
 		jobs <- i
 	}
 	close(jobs)
@@ -453,22 +481,23 @@ func populateFormatTokensConcurrent(
 	var firstErr error
 	var errOnce sync.Once
 	wCount := workers
-	if n < wCount {
-		wCount = n
+	if count < wCount {
+		wCount = count
 	}
 	for w := 0; w < wCount; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for idx := range jobs {
-				blk := RenderGroupBlock(cache.RankedGroups[idx], f)
+			for relIdx := range jobs {
+				absIdx := startIdx + relIdx
+				blk := RenderGroupBlock(cache.RankedGroups[absIdx], f)
 				t, tErr := rt.Tokenize(ctx, blk, false)
 				if tErr != nil {
 					errOnce.Do(func() { firstErr = tErr })
 					return
 				}
-				arr[idx] = len(t)
-				tokSlices[idx] = t
+				sliceLens[relIdx] = len(t)
+				sliceToks[relIdx] = t
 			}
 		}()
 	}
@@ -477,16 +506,19 @@ func populateFormatTokensConcurrent(
 		return firstErr
 	}
 
-	byKey := make(map[string][]int32, n)
-	for i, g := range cache.RankedGroups {
-		byKey[g.GroupKey] = tokSlices[i]
-	}
-
 	cache.mu.Lock()
-	cache.HeaderOverhead[f] = len(hToks)
-	cache.HeaderPrefixTokens[f] = hdrPrefToks
-	cache.GroupTokLen[f] = arr
-	cache.GroupBodyByKey[f] = byKey
+	arr := cache.GroupTokLen[f]
+	byKey := cache.GroupBodyByKey[f]
+	for i := 0; i < count; i++ {
+		absIdx := startIdx + i
+		if absIdx >= cache.TokenizedUpTo[f] {
+			arr[absIdx] = sliceLens[i]
+			byKey[cache.RankedGroups[absIdx].GroupKey] = sliceToks[i]
+		}
+	}
+	if limit > cache.TokenizedUpTo[f] {
+		cache.TokenizedUpTo[f] = limit
+	}
 	cache.mu.Unlock()
 	return nil
 }
@@ -516,12 +548,46 @@ func PrepareFormatTokenCache(
 		return len(ek) >= 3 && strings.Contains(qLower, ek)
 	}
 
+	maxSc := 0.0
+	for _, g := range groups {
+		if g.MaxScore > maxSc {
+			maxSc = g.MaxScore
+		}
+	}
+	if maxSc <= 0 {
+		maxSc = 1.0
+	}
+
 	ranked := append([]EquivalenceGroup(nil), groups...)
 	sort.SliceStable(ranked, func(i, j int) bool {
 		ei := entityInQuery(ranked[i].PrimaryEntityKey)
 		ej := entityInQuery(ranked[j].PrimaryEntityKey)
 		if ei != ej {
 			return ei
+		}
+		ri := ranked[i].MaxScore / maxSc
+		rj := ranked[j].MaxScore / maxSc
+		// For supplemental non-core shards (`rel < 0.45`), use a 2-band coarse filter (`>= 0.18` domain-cluster match vs `< 0.18` weak tail)
+		// so per-query `maxSc` denominator shifts never permute homogeneous cluster shards (`bg-spec-000, 004, 008...`) across turns!
+		if !ei && !ej && ri < 0.45 && rj < 0.45 {
+			bi := 0
+			if ri >= 0.18 {
+				bi = 1
+			}
+			bj := 0
+			if rj >= 0.18 {
+				bj = 1
+			}
+			if bi != bj {
+				return bi > bj
+			}
+			if ranked[i].PrimaryEntityKey != ranked[j].PrimaryEntityKey {
+				return ranked[i].PrimaryEntityKey < ranked[j].PrimaryEntityKey
+			}
+			if ranked[i].Volatility != ranked[j].Volatility {
+				return ranked[i].Volatility < ranked[j].Volatility
+			}
+			return ranked[i].GroupKey < ranked[j].GroupKey
 		}
 		if ranked[i].MaxScore != ranked[j].MaxScore {
 			return ranked[i].MaxScore > ranked[j].MaxScore
@@ -532,15 +598,6 @@ func PrepareFormatTokenCache(
 		return ranked[i].GroupKey < ranked[j].GroupKey
 	})
 
-	maxSc := 0.0
-	for _, g := range ranked {
-		if g.MaxScore > maxSc {
-			maxSc = g.MaxScore
-		}
-	}
-	if maxSc <= 0 {
-		maxSc = 1.0
-	}
 	coreEntities := make(map[string]bool)
 	for _, g := range ranked {
 		if entityInQuery(g.PrimaryEntityKey) {
@@ -558,27 +615,55 @@ func PrepareFormatTokenCache(
 		}
 	}
 
+	posLimit := 0
+	for rIdx, g := range ranked {
+		rel := g.MaxScore / maxSc
+		if coreEntities[g.PrimaryEntityKey] || rIdx == 0 || (rIdx < 5 && rel >= 0.32) || (rIdx < 4 && g.IsClosureRequired) {
+			posLimit = rIdx + 1
+		}
+	}
+	initTokLimit := posLimit + 4
+	if initTokLimit < 8 {
+		initTokLimit = 8
+	}
+	if initTokLimit > len(ranked) {
+		initTokLimit = len(ranked)
+	}
+
 	cache := &PreparedFormatCache{
-		Envelope:           env,
-		BasePrompt:         basePrompt,
-		BaseTokens:         baseToks,
-		RankedGroups:       ranked,
-		MaxSeedScore:       maxSc,
-		CoreEntitySet:      coreEntities,
-		GroupTokLen:        make(map[RenderFormat][]int, 3),
-		GroupBodyByKey:     make(map[RenderFormat]map[string][]int32, 3),
-		HeaderOverhead:     make(map[RenderFormat]int, 3),
-		HeaderPrefixTokens: make(map[RenderFormat][]int32, 3),
+		Envelope:             env,
+		BasePrompt:           basePrompt,
+		BaseTokens:           baseToks,
+		RankedGroups:         ranked,
+		MaxSeedScore:         maxSc,
+		CoreEntitySet:        coreEntities,
+		PositiveUtilityLimit: initTokLimit,
+		TokenizedUpTo:        make(map[RenderFormat]int, 3),
+		GroupTokLen:          make(map[RenderFormat][]int, 3),
+		GroupBodyByKey:       make(map[RenderFormat]map[string][]int32, 3),
+		HeaderOverhead:       make(map[RenderFormat]int, 3),
+		HeaderPrefixTokens:   make(map[RenderFormat][]int32, 3),
 	}
 
 	primaryFmt := requestedFormat
 	if primaryFmt == "" || primaryFmt == FormatAuto {
 		primaryFmt = FormatFactDSL
 	}
-	if err := populateFormatTokensConcurrent(ctx, rt, cache, primaryFmt); err != nil {
+	// Pre-tokenize only the positive-utility prefix slice upfront (CONTRA-040); tail background shards are tokenized lazily on demand.
+	if err := populateFormatTokensUpTo(ctx, rt, cache, primaryFmt, initTokLimit); err != nil {
 		return nil, err
 	}
 	return cache, nil
+}
+
+func canonicalLessGroup(a, b EquivalenceGroup) bool {
+	if a.PrimaryEntityKey != b.PrimaryEntityKey {
+		return a.PrimaryEntityKey < b.PrimaryEntityKey
+	}
+	if a.Volatility != b.Volatility {
+		return a.Volatility < b.Volatility
+	}
+	return a.GroupKey < b.GroupKey
 }
 
 func orderZoneAInMemory(
@@ -594,27 +679,30 @@ func orderZoneAInMemory(
 	if len(zoneA) <= 1 {
 		return append([]EquivalenceGroup(nil), zoneA...)
 	}
-	rem := append([]EquivalenceGroup(nil), zoneA...)
-	// Order core target-entity anchors first (canonically by Entity, Volatility, GroupKey) and relegate lower-relevance
-	// supplemental Zone-A groups to the end of Zone A so core prefixes stay invariant across budgets and turns!
-	sort.SliceStable(rem, func(i, j int) bool {
-		ci := cache != nil && (cache.CoreEntitySet[rem[i].PrimaryEntityKey] || rem[i].IsClosureRequired)
-		cj := cache != nil && (cache.CoreEntitySet[rem[j].PrimaryEntityKey] || rem[j].IsClosureRequired)
-		if ci != cj {
-			return ci
+	var coreZA, suppZA []EquivalenceGroup
+	for _, g := range zoneA {
+		isCore := cache != nil && (cache.CoreEntitySet[g.PrimaryEntityKey] || g.IsClosureRequired)
+		if isCore {
+			coreZA = append(coreZA, g)
+		} else {
+			suppZA = append(suppZA, g)
 		}
-		if ci && cj {
-			if rem[i].PrimaryEntityKey != rem[j].PrimaryEntityKey {
-				return rem[i].PrimaryEntityKey < rem[j].PrimaryEntityKey
-			}
-		} else if rem[i].MaxScore != rem[j].MaxScore {
-			return rem[i].MaxScore > rem[j].MaxScore
-		}
-		if rem[i].Volatility != rem[j].Volatility {
-			return rem[i].Volatility < rem[j].Volatility
-		}
-		return rem[i].GroupKey < rem[j].GroupKey
-	})
+	}
+	sort.SliceStable(coreZA, func(i, j int) bool { return canonicalLessGroup(coreZA[i], coreZA[j]) })
+	sort.SliceStable(suppZA, func(i, j int) bool { return canonicalLessGroup(suppZA[i], suppZA[j]) })
+
+	rem := make([]EquivalenceGroup, 0, len(zoneA))
+	if len(suppZA) >= 2 && len(coreZA) > 0 {
+		// Multi-shard window (CONTRA-041): place canonical query-agnostic domain-cluster shards FIRST (maximizing cross-query
+		// prefix LCP across different entities in the same session/cluster) and place query-specific core target anchors AT THE
+		// RECENCY TAIL of Zone A immediately adjacent to `[QUERY]` (eliminating 4k/8k Lost-in-the-Middle dilution!).
+		rem = append(rem, suppZA...)
+		rem = append(rem, coreZA...)
+	} else {
+		// Lean budget (`len(suppZA) <= 1`, e.g., B<=256 / Dinkelbach auto / single-distractor anchor): keep core entity at head!
+		rem = append(rem, coreZA...)
+		rem = append(rem, suppZA...)
+	}
 	if tierMgr == nil || !tierMgr.HasAnyResidentBlocks() {
 		return rem
 	}
@@ -780,13 +868,26 @@ func SelectOptimalFormatAndGroups(
 	bestWeightedNetPrefill := 1e18
 	bestTotalTok := int(^uint(0) >> 1)
 
-	evalFormatList := func(fmtList []RenderFormat) error {
+	evalFormatList := func(fmtList []RenderFormat, maxGroupCap int) error {
 		for _, fmtCand := range fmtList {
-			if pErr := populateFormatTokensConcurrent(ctx, rt, cache, fmtCand); pErr != nil {
+			needLimit := len(cache.RankedGroups)
+			if maxGroupCap > 0 && maxGroupCap < needLimit {
+				needLimit = maxGroupCap
+			} else if evidenceBudgetTokens > 0 {
+				estCap := evidenceBudgetTokens/18 + 6
+				if estCap < cache.PositiveUtilityLimit {
+					estCap = cache.PositiveUtilityLimit
+				}
+				if estCap < needLimit {
+					needLimit = estCap
+				}
+			}
+			if pErr := populateFormatTokensUpTo(ctx, rt, cache, fmtCand, needLimit); pErr != nil {
 				return pErr
 			}
 			cache.mu.Lock()
 			gToks := cache.GroupTokLen[fmtCand]
+			upTo := cache.TokenizedUpTo[fmtCand]
 			estUsed := cache.HeaderOverhead[fmtCand]
 			hdrLen := len(cache.HeaderPrefixTokens[fmtCand])
 			cache.mu.Unlock()
@@ -797,6 +898,12 @@ func SelectOptimalFormatAndGroups(
 			var dropped []string
 
 			for idx, g := range cache.RankedGroups {
+				if idx >= upTo {
+					for _, r := range g.Records {
+						dropped = append(dropped, r.FactID)
+					}
+					continue
+				}
 				addEst := gToks[idx]
 				// Keep all immutable (`Volatility <= 0.35`) records inside Zone A (core anchors at head, supplemental at tail)
 				// and reserve `[ZONE_B:ADAPTIVE_DELTA]` strictly for volatile live patches (`Volatility > 0.35`).
@@ -901,12 +1008,24 @@ func SelectOptimalFormatAndGroups(
 		return nil
 	}
 
-	if err := evalFormatList(candidates); err != nil {
+	if err := evalFormatList(candidates, 0); err != nil {
 		return "", nil, nil, "", nil, 0, nil, err
 	}
-	if isAutoFmt && bestAdmittedCount == 0 && evidenceBudgetTokens > 0 && evidenceBudgetTokens <= 192 {
-		if err := evalFormatList([]RenderFormat{FormatCompactProse, FormatHeaderTSV}); err != nil {
-			return "", nil, nil, "", nil, 0, nil, err
+	// Sub-48-token budgets (`B=32 < K_min`) can never hold a provenance-grounded FactRecord, and TSV's 24-token header is
+	// strictly dominated on `<= 192` tokens; only probe CompactProse on group 0 when FactDSL missed by `<= 8` tokens (CONTRA-040).
+	if isAutoFmt && bestAdmittedCount == 0 && evidenceBudgetTokens >= 48 && evidenceBudgetTokens <= 192 {
+		cache.mu.Lock()
+		dslG := cache.GroupTokLen[FormatFactDSL]
+		dslH := cache.HeaderOverhead[FormatFactDSL]
+		firstEst := 999999
+		if len(dslG) > 0 && dslG[0] > 0 {
+			firstEst = dslH + dslG[0]
+		}
+		cache.mu.Unlock()
+		if firstEst <= evidenceBudgetTokens+8 {
+			if err := evalFormatList([]RenderFormat{FormatCompactProse}, 1); err != nil {
+				return "", nil, nil, "", nil, 0, nil, err
+			}
 		}
 	}
 

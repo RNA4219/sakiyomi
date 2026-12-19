@@ -123,6 +123,11 @@ type LlamaServerClient struct {
 	slotSaveSupported bool
 	cachedModelID     string
 	cachedKVQuant     string
+	cachedPropsAt     time.Time
+	cachedTotalSlots  int
+	cachedBuildInfo   string
+	cachedSavePath    string
+	cachedNCtx        int
 	envelopeCache     map[string]ChatEnvelope
 	tokenCache        map[string][]int32
 	tokenCacheOrder   []string
@@ -240,40 +245,55 @@ func NewLlamaServerClient(baseURL string, timeout time.Duration, allowRemote ...
 	return c
 }
 
-// ProbeCapabilities queries `/props` and `/slots` non-destructively.
+// ProbeCapabilities queries `/props` (memoized for 60s across warm persistent sessions) and `/slots` non-destructively.
 func (c *LlamaServerClient) ProbeCapabilities(ctx context.Context) (RuntimeCapabilities, error) {
 	if c.urlErr != nil {
 		return RuntimeCapabilities{}, c.urlErr
 	}
-	var props struct {
-		TotalSlots   int    `json:"total_slots"`
-		ModelAlias   string `json:"model_alias"`
-		ModelPath    string `json:"model_path"`
-		SlotSavePath string `json:"slot_save_path"`
-		BuildInfo    string `json:"build_info"`
-		DefaultGen   struct {
-			Params struct {
-				CacheTypeK string `json:"cache_type_k"`
-				CacheTypeV string `json:"cache_type_v"`
-			} `json:"params"`
-		} `json:"default_generation_settings"`
+	c.mu.Lock()
+	haveWarmProps := !c.cachedPropsAt.IsZero() && time.Since(c.cachedPropsAt) < 60*time.Second && c.cachedModelID != ""
+	modelID := c.cachedModelID
+	kvQuant := c.cachedKVQuant
+	totalSlots := c.cachedTotalSlots
+	buildInfo := c.cachedBuildInfo
+	savePathProp := c.cachedSavePath
+	nCtx := c.cachedNCtx
+	c.mu.Unlock()
+
+	if !haveWarmProps {
+		var props struct {
+			TotalSlots   int    `json:"total_slots"`
+			ModelAlias   string `json:"model_alias"`
+			ModelPath    string `json:"model_path"`
+			SlotSavePath string `json:"slot_save_path"`
+			BuildInfo    string `json:"build_info"`
+			DefaultGen   struct {
+				Params struct {
+					CacheTypeK string `json:"cache_type_k"`
+					CacheTypeV string `json:"cache_type_v"`
+				} `json:"params"`
+			} `json:"default_generation_settings"`
+		}
+		if err := c.getJSON(ctx, "/props", &props); err != nil {
+			return RuntimeCapabilities{}, err
+		}
+		modelID = props.ModelAlias
+		if modelID == "" {
+			modelID = props.ModelPath
+		}
+		kvQuant = strings.TrimSpace(props.DefaultGen.Params.CacheTypeK)
+		if kvQuant == "" {
+			kvQuant = "q8_0"
+		}
+		totalSlots = props.TotalSlots
+		buildInfo = props.BuildInfo
+		savePathProp = props.SlotSavePath
 	}
-	if err := c.getJSON(ctx, "/props", &props); err != nil {
-		return RuntimeCapabilities{}, err
-	}
+
 	slots, err := c.QuerySlots(ctx)
 	if err != nil {
 		return RuntimeCapabilities{}, err
 	}
-	modelID := props.ModelAlias
-	if modelID == "" {
-		modelID = props.ModelPath
-	}
-	kvQuant := strings.TrimSpace(props.DefaultGen.Params.CacheTypeK)
-	if kvQuant == "" {
-		kvQuant = "q8_0"
-	}
-	nCtx := 0
 	active := 0
 	for _, s := range slots {
 		if s.NCtx > nCtx {
@@ -283,7 +303,6 @@ func (c *LlamaServerClient) ProbeCapabilities(ctx context.Context) (RuntimeCapab
 			active++
 		}
 	}
-	totalSlots := props.TotalSlots
 	if totalSlots <= 0 {
 		totalSlots = len(slots)
 	}
@@ -298,7 +317,14 @@ func (c *LlamaServerClient) ProbeCapabilities(ctx context.Context) (RuntimeCapab
 		c.cachedModelID = modelID
 	}
 	c.cachedKVQuant = kvQuant
-	saveOK := props.SlotSavePath != ""
+	if !haveWarmProps {
+		c.cachedPropsAt = time.Now()
+		c.cachedTotalSlots = totalSlots
+		c.cachedBuildInfo = buildInfo
+		c.cachedSavePath = savePathProp
+		c.cachedNCtx = nCtx
+	}
+	saveOK := savePathProp != ""
 	if c.slotSaveKnown {
 		saveOK = c.slotSaveSupported
 	} else if !saveOK {
@@ -316,7 +342,7 @@ func (c *LlamaServerClient) ProbeCapabilities(ctx context.Context) (RuntimeCapab
 		ContextLength:     nCtx,
 		ActiveDecodeSlots: active,
 		SlotSaveSupported: saveOK,
-		BuildInfo:         props.BuildInfo,
+		BuildInfo:         buildInfo,
 	}, nil
 }
 
@@ -503,10 +529,11 @@ func (c *LlamaServerClient) EraseSlotKV(ctx context.Context, slotID int) error {
 	err := c.postJSON(ctx, path, map[string]any{}, nil)
 	if err != nil && (strings.Contains(err.Error(), "status 501") || strings.Contains(err.Error(), "not_supported_error")) {
 		return c.postJSON(ctx, "/completion", map[string]any{
-			"prompt":       []int32{198},
+			"prompt":       []int32{198, 32},
 			"id_slot":      slotID,
-			"n_predict":    0,
-			"cache_prompt": true,
+			"n_predict":    1,
+			"temperature":  0.0,
+			"cache_prompt": false,
 			"stream":       false,
 		}, nil)
 	}

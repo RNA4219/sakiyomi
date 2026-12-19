@@ -89,9 +89,11 @@ func OptimizeDinkelbachJCA(
 	groupUtility := make(map[string]float64, len(prep.RankedGroups))
 	isCoreKey := make(map[string]bool, len(prep.RankedGroups))
 	var totalInfoMass, coreInfoMass float64
+	posGroupsTotal := 0
 	coreTokNeed := 16
 	prep.mu.Lock()
 	dslLens := prep.GroupTokLen[FormatFactDSL]
+	dslUpTo := prep.TokenizedUpTo[FormatFactDSL]
 	prep.mu.Unlock()
 
 	for rankIdx, g := range prep.RankedGroups {
@@ -109,13 +111,16 @@ func OptimizeDinkelbachJCA(
 			u = math.Pow(effRel, 1.30) / math.Pow(1.0+0.40*float64(rankIdx), 1.05)
 			isCoreKey[g.GroupKey] = true
 			coreInfoMass += u
-			if rankIdx < len(dslLens) {
+			if rankIdx < dslUpTo && rankIdx < len(dslLens) {
 				coreTokNeed += dslLens[rankIdx]
 			}
 		} else if rel >= 0.32 && rankIdx < 5 {
 			u = 0.05 * math.Pow(rel, 2.0) / math.Pow(1.0+1.00*float64(rankIdx), 1.80)
 		} else {
 			u = 0.0
+		}
+		if u > 0 {
+			posGroupsTotal++
 		}
 		groupUtility[g.GroupKey] = u
 		totalInfoMass += u
@@ -154,6 +159,11 @@ func OptimizeDinkelbachJCA(
 	}
 	var prevMemo *memoPlan
 	prevMaxNeed := -1
+	prevPosCovered := 0
+	maxResEvTok := 0
+	if tierMgr != nil {
+		maxResEvTok = maxInt(0, tierMgr.MaxResidentTokens(salt)-len(prep.BaseTokens))
+	}
 
 	for _, b := range budgets {
 		var fmtChosen RenderFormat
@@ -163,15 +173,22 @@ func OptimizeDinkelbachJCA(
 		var evTok int
 		var withheld []string
 
-		if prevMemo != nil && len(prevMemo.withheld) == 0 && (b < 0 || (prevMaxNeed >= 0 && b >= prevMaxNeed)) {
-			// Previous smaller budget already admitted 100% of closed facts! Reuse without redundant /tokenize calls.
+		// Exact Dinkelbach Pareto pruning (CONTRA-040):
+		// 1) If `prevMemo` already admitted 100% of closed facts (`len(withheld)==0`), OR
+		// 2) In multi-budget `auto` mode (`len(budgets) > 1`), once `prevMemo` already covered 100% of positive-utility (`u > 0`)
+		//    groups AND exceeded any live-resident L0/L1 KV prefix (`evTok >= maxResEvTok`), admitting additional `u == 0`
+		//    noise distractors strictly increases Joules and monotonically reduces `pCorrect` via Lost-in-the-Middle dilution!
+		canParetoPrune := len(budgets) > 1 && prevMemo != nil && posGroupsTotal > 0 &&
+			prevPosCovered >= posGroupsTotal && prevMemo.evTok >= maxResEvTok && (b < 0 || b > prevMemo.evTok)
+
+		if (prevMemo != nil && len(prevMemo.withheld) == 0 && (b < 0 || (prevMaxNeed >= 0 && b >= prevMaxNeed))) || canParetoPrune {
 			fmtChosen = prevMemo.fmt
 			zA = prevMemo.zA
 			zB = prevMemo.zB
 			fullPrompt = prevMemo.prompt
 			fullToks = prevMemo.toks
 			evTok = prevMemo.evTok
-			withheld = nil
+			withheld = prevMemo.withheld
 		} else {
 			fmtChosen, zA, zB, fullPrompt, fullToks, evTok, withheld, err = SelectOptimalFormatAndGroups(
 				ctx, rt, tierMgr, salt, groups, query, b, requestedFormat, prep,
@@ -179,9 +196,21 @@ func OptimizeDinkelbachJCA(
 			if err != nil {
 				return DinkelbachPlanOutput{}, err
 			}
-			if len(withheld) == 0 {
-				prevMemo = &memoPlan{fmt: fmtChosen, zA: zA, zB: zB, prompt: fullPrompt, toks: fullToks, evTok: evTok}
+			posCnt := 0
+			for _, g := range zA {
+				if groupUtility[g.GroupKey] > 0 {
+					posCnt++
+				}
+			}
+			for _, g := range zB {
+				if groupUtility[g.GroupKey] > 0 {
+					posCnt++
+				}
+			}
+			if len(withheld) == 0 || (len(budgets) > 1 && posGroupsTotal > 0 && posCnt >= posGroupsTotal) {
+				prevMemo = &memoPlan{fmt: fmtChosen, zA: zA, zB: zB, prompt: fullPrompt, toks: fullToks, evTok: evTok, withheld: withheld}
 				prevMaxNeed = evTok
+				prevPosCovered = posCnt
 			}
 		}
 
@@ -332,26 +361,42 @@ func OptimizeDinkelbachJCA(
 
 		zoneAWrapped := ""
 		if len(r.zA) > 0 {
-			coreZA := make([]EquivalenceGroup, 0, len(r.zA))
+			leadSupp := make([]EquivalenceGroup, 0, len(r.zA))
 			for _, g := range r.zA {
-				if isCoreKey[g.GroupKey] {
-					coreZA = append(coreZA, g)
+				if !isCoreKey[g.GroupKey] {
+					leadSupp = append(leadSupp, g)
 				} else {
 					break
 				}
 			}
-			if len(coreZA) == 0 {
-				coreZA = r.zA
-			}
-			if len(coreZA) == len(r.zA) {
-				nextDelimiter := "\n[QUERY]\n"
-				if len(r.zB) > 0 {
-					nextDelimiter = "[ZONE_B:ADAPTIVE_DELTA]\n"
+			if len(leadSupp) >= 2 {
+				anchorN := len(leadSupp)
+				if anchorN >= 3 {
+					anchorN = len(leadSupp) - 1
 				}
-				zoneAWrapped = prep.Envelope.WrapPrefix(RenderZoneAPrefixOnly(coreZA, r.fmt) + nextDelimiter)
+				zoneAWrapped = prep.Envelope.WrapPrefix(RenderZoneAPrefixOnly(leadSupp[:anchorN], r.fmt))
 			} else {
-				// Core head prefix ends cleanly before supplemental tail groups inside Zone A!
-				zoneAWrapped = prep.Envelope.WrapPrefix(RenderZoneAPrefixOnly(coreZA, r.fmt))
+				coreZA := make([]EquivalenceGroup, 0, len(r.zA))
+				for _, g := range r.zA {
+					if isCoreKey[g.GroupKey] {
+						coreZA = append(coreZA, g)
+					} else {
+						break
+					}
+				}
+				if len(coreZA) == 0 {
+					coreZA = r.zA
+				}
+				if len(coreZA) == len(r.zA) {
+					nextDelimiter := "\n[QUERY]\n"
+					if len(r.zB) > 0 {
+						nextDelimiter = "[ZONE_B:ADAPTIVE_DELTA]\n"
+					}
+					zoneAWrapped = prep.Envelope.WrapPrefix(RenderZoneAPrefixOnly(coreZA, r.fmt) + nextDelimiter)
+				} else {
+					// Core head prefix ends cleanly before supplemental tail groups inside Zone A!
+					zoneAWrapped = prep.Envelope.WrapPrefix(RenderZoneAPrefixOnly(coreZA, r.fmt))
+				}
 			}
 		}
 

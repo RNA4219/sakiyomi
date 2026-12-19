@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,6 +54,7 @@ func RunDeterministicSuites() BenchReport {
 		{"07_zerocopy_mmap_bmw_vs_bruteforce_parity", suiteZeroCopyMmapParity},
 		{"08_eleven_budget_dinkelbach_and_decode_bandwidth_tax", suiteElevenBudgetDinkelbach},
 		{"09_multislot_boilerplate_guard_and_zonea_core_stability", suiteMultiSlotBoilerplateAndZoneAStability},
+		{"10_dinkelbach_pareto_pruning_and_cluster_prefix_stability", suiteDinkelbachParetoPruningAndClusterPrefix},
 	}
 
 	var verdicts []SuiteVerdict
@@ -854,5 +856,134 @@ func suiteMultiSlotBoilerplateAndZoneAStability() (map[string]any, error) {
 		"followup_affinity_slot":   plFollow.Optimal.TargetSlotID,
 		"followup_reused_tokens":   plFollow.Optimal.ReusableKVTokens,
 		"zonea_checkpoint_intact":  true,
+	}, nil
+}
+
+func suiteDinkelbachParetoPruningAndClusterPrefix() (map[string]any, error) {
+	ctx := context.Background()
+	rt := connector.NewOfflineMockRuntime(4, false)
+	mgr, _ := kvtier.NewManager(kvtier.ManagerConfig{NumVRAMSlots: 4, BlockSize: 16})
+	spec := kvtier.DefaultQwen35BMoESpec()
+	hw := kvtier.RTX3090Profile()
+	env, _ := rt.ResolveChatEnvelope(ctx, planner.CanonicalSystemPreamble)
+	salt := kvtier.ExecutionSalt{
+		ModelID:            spec.ModelID,
+		ChatTemplateDigest: env.TemplateDigest,
+		KVQuantization:     "q8_0",
+		Scope:              "public",
+	}
+
+	// 1. Verify demand-sliced lazy tokenization + B=32 sub-K_min guard + Dinkelbach Pareto pruning over 48 groups:
+	// Naive 3-format tokenization across 48 groups + 11 budgets would take ~155+ Tokenize calls; lazy Pareto pruning MUST take <= 28!
+	var facts []store.FactRecord
+	scores := make(map[string]float64, 48)
+	coreRec := store.FactRecord{
+		FactID:     "core-alpha",
+		Entity:     "AlphaEngine",
+		Attribute:  "MaxBandwidth",
+		Value:      "273 GB/s",
+		Body:       "Primary core specification record for Pareto-pruned Dinkelbach evaluation",
+		Scope:      "public",
+		ValidFrom:  100,
+		Volatility: 0.10,
+	}
+	coreRec.ComputeRevisionDigest()
+	facts = append(facts, coreRec)
+	scores[coreRec.RevisionDigest] = 18.0
+
+	for i := 0; i < 47; i++ {
+		d := store.FactRecord{
+			FactID:     fmt.Sprintf("tail-shard-%03d", i),
+			Entity:     fmt.Sprintf("SharedClusterShard%03d", i),
+			Attribute:  "LatencyAudit",
+			Value:      fmt.Sprintf("%d ms", 10+i),
+			Body:       "Shared domain cluster background telemetry record for multi-entity prefix sharing",
+			Scope:      "public",
+			ValidFrom:  50,
+			Volatility: 0.15,
+		}
+		d.ComputeRevisionDigest()
+		facts = append(facts, d)
+		// Slightly jittered low scores (< 0.24 * 18.0) to exercise quantized tie-bucket canonical ordering!
+		scores[d.RevisionDigest] = 2.5 + float64(i%3)*0.01
+	}
+
+	rt.TokenizeCalls = 0
+	plAuto, err := planner.OptimizeDinkelbachJCA(
+		ctx, rt, mgr, spec, hw, salt, facts, scores,
+		"What is the MaxBandwidth of AlphaEngine?",
+		planner.Standard11Budgets, planner.FormatAuto, 72, false, false,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if rt.TokenizeCalls > 28 {
+		return nil, fmt.Errorf("expected demand-sliced Pareto-pruned Dinkelbach to use <= 28 Tokenize calls over 48 groups, got %d", rt.TokenizeCalls)
+	}
+	if plAuto.Optimal.AdmittedFactCount == 0 || plAuto.Optimal.TotalPromptTokens > 320 {
+		return nil, fmt.Errorf("expected lean Pareto-optimal auto budget, got admitted=%d tok=%d",
+			plAuto.Optimal.AdmittedFactCount, plAuto.Optimal.TotalPromptTokens)
+	}
+
+	// 2. Verify cross-entity canonical cluster prefix sharing + recency tail core placement at B=1024:
+	clusterSetA := append([]store.FactRecord{coreRec}, facts[1:7]...)
+	scA := make(map[string]float64, 7)
+	scA[coreRec.RevisionDigest] = 18.0
+	for idx, r := range facts[1:7] {
+		scA[r.RevisionDigest] = 3.20 - float64(idx%2)*0.005
+	}
+	pl1, err := planner.OptimizeDinkelbachJCA(
+		ctx, rt, mgr, spec, hw, salt, clusterSetA, scA,
+		"Report AlphaEngine MaxBandwidth.",
+		[]int{1024}, planner.FormatAuto, 32, false, false,
+	)
+	if err != nil {
+		return nil, err
+	}
+	ep, _ := mgr.BeginSlotStaging(1)
+	_ = mgr.CommitSlotReady(1, ep, salt, pl1.Optimal.PromptTokens, "", pl1.Optimal.AdmittedFactDigests)
+
+	betaRec := store.FactRecord{
+		FactID:     "core-beta",
+		Entity:     "BetaGovernor",
+		Attribute:  "UMAPolicy",
+		Value:      "Suppressed",
+		Body:       "Distinct entity queried in the same domain cluster session",
+		Scope:      "public",
+		ValidFrom:  100,
+		Volatility: 0.10,
+	}
+	betaRec.ComputeRevisionDigest()
+	clusterSetB := append([]store.FactRecord{betaRec}, facts[1:7]...)
+	scB := make(map[string]float64, 7)
+	scB[betaRec.RevisionDigest] = 19.0
+	// Invert tiny BM25 tie jitter across the 6 shared shards to verify quantized tie-bucket stability!
+	for idx, r := range facts[1:7] {
+		scB[r.RevisionDigest] = 3.19 + float64(idx%2)*0.005
+	}
+	pl2, err := planner.OptimizeDinkelbachJCA(
+		ctx, rt, mgr, spec, hw, salt, clusterSetB, scB,
+		"How does BetaGovernor UMAPolicy behave?",
+		[]int{1024}, planner.FormatAuto, 32, false, false,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if pl2.Optimal.TargetSlotID != 1 || pl2.Optimal.ReusableKVTokens < 150 {
+		return nil, fmt.Errorf("expected cross-entity cluster query to reuse Slot 1 (>150 KV tokens), got slot=%d reuse=%d",
+			pl2.Optimal.TargetSlotID, pl2.Optimal.ReusableKVTokens)
+	}
+	idxShard := strings.Index(pl2.Optimal.Prompt, "SharedClusterShard000")
+	idxCore := strings.Index(pl2.Optimal.Prompt, "BetaGovernor")
+	idxQuery := strings.Index(pl2.Optimal.Prompt, "[QUERY]")
+	if idxShard < 0 || idxCore <= idxShard || idxQuery <= idxCore {
+		return nil, fmt.Errorf("expected shared cluster shards before recency-tail core entity before [QUERY], got shard=%d core=%d query=%d",
+			idxShard, idxCore, idxQuery)
+	}
+
+	return map[string]any{
+		"pareto_auto_tokenize_calls":    rt.TokenizeCalls,
+		"cross_entity_reused_kv_tokens": pl2.Optimal.ReusableKVTokens,
+		"recency_tail_core_verified":    true,
 	}, nil
 }

@@ -29,7 +29,7 @@ import (
 	"github.com/RNA4219/sakiyomi/store"
 )
 
-const engineVersion = "0.3.0"
+const engineVersion = "0.4.0"
 
 const (
 	exitOK               = 0
@@ -516,7 +516,7 @@ func cmdQuery(args []string) int {
 	resMap, code := executeQuerySession(
 		ctx, *workdir, *query, *budgetStr, *formatStr, *llamaURL, *device, *allowRemote,
 		*maxToks, *validAt, *knownSeq, *scope, *topK, *allowZeroParametric,
-		nil, nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil, false,
 	)
 	writeOut(*asJSON, resMap)
 	return code
@@ -535,10 +535,12 @@ func executeQuerySession(
 	warmRT connector.Runtime,
 	warmSpec *kvtier.ModelKVSpec,
 	warmHW *kvtier.HardwareProfile,
+	warmCaps *connector.RuntimeCapabilities,
 	warmMgr *kvtier.Manager,
 	warmHint *warmWorkspaceHint,
 	warmLedger *store.MemoryLedger,
 	warmIdx *store.MmapIndex,
+	deferPersist bool,
 ) (map[string]any, int) {
 	t0 := time.Now()
 	if maxToks <= 0 {
@@ -563,9 +565,17 @@ func executeQuerySession(
 		rt = warmRT
 		spec = *warmSpec
 		hw = *warmHW
-		caps, err = rt.ProbeCapabilities(ctx)
-		if err != nil {
-			return map[string]any{"status": "error", "exit_code": exitRuntimeError, "error": err.Error()}, exitRuntimeError
+		if warmCaps != nil && !hw.UnifiedMemory {
+			// Discrete-GPU persistent RPC fast-path (CONTRA-042): avoid per-turn GET /props + GET /slots HTTP RTTs!
+			caps = *warmCaps
+		} else {
+			caps, err = rt.ProbeCapabilities(ctx)
+			if err != nil {
+				return map[string]any{"status": "error", "exit_code": exitRuntimeError, "error": err.Error()}, exitRuntimeError
+			}
+			if warmCaps != nil {
+				*warmCaps = caps
+			}
 		}
 		if caps.ModelID != "" {
 			spec.ModelID = caps.ModelID
@@ -739,10 +749,37 @@ func executeQuerySession(
 		}
 	}
 
-	// Note: explicit `n_predict=0` Zone-A boundary pre-warming on Hybrid Recurrent SSMs is executed during
-	// inter-turn think-time via `sakiyomi prefetch` (`SpeculateDuringRetrieval`) so zero-think-time single-turn
-	// queries never pay an extra synchronous round-trip latency penalty.
+	// One-time Turn-1 Hybrid Recurrent SSM (`Gated-DeltaNet`) Zone-A boundary checkpoint seed (CONTRA-036 / CONTRA-043):
+	// When populating an unanchored slot on a Hybrid-SSM model without `--slot-save-path`, planting one `n_predict=0`
+	// boundary checkpoint at `ZoneAPrefixTokens` (`88..960` tok) cuts 4-turn wall latency by ~19% and unlocks 80%+
+	// physical KV+SSM reuse on Turns 2..N, while charging Turn-1 seed tokens strictly honestly (`reused = seed.ReusedKVTokens`,
+	// zero same-turn self-hit inflation!).
 	zATokLen := len(chosen.ZoneAPrefixTokens)
+	didSameTurnSeed := false
+	seedReused := 0
+	seedTTFTMs := 0.0
+	didSnapshotRestore := executedAction == string(kvtier.ActionRestoreL1) || executedAction == string(kvtier.ActionRestoreL2)
+	isHybridSSM := spec.Arch == kvtier.ArchHybridSSM || spec.NumSSMLayers > 0
+	if isHybridSSM && !hw.UnifiedMemory && !didSnapshotRestore && zATokLen >= 88 && zATokLen <= 2400 && len(chosen.PromptTokens) >= zATokLen+8 {
+		seedSlot := targetSlot
+		if seedSlot < 0 {
+			if resBefore.EmptySlotID >= 0 {
+				seedSlot = resBefore.EmptySlotID
+			} else if resBefore.IdleSlotID >= 0 {
+				seedSlot = resBefore.IdleSlotID
+			} else {
+				seedSlot = 0
+			}
+		}
+		if seedSlot >= 0 && !mgr.HasUsableCheckpoint(seedSlot, salt, chosen.PromptTokens, 88) {
+			if seedRes, sErr := rt.PreWarmSlot(ctx, seedSlot, "", chosen.ZoneAPrefixTokens); sErr == nil {
+				targetSlot = seedRes.SlotID
+				didSameTurnSeed = true
+				seedReused = seedRes.ReusedKVTokens
+				seedTTFTMs = seedRes.TTFTMs
+			}
+		}
+	}
 
 	comp, err := rt.CompleteWithSlot(ctx, connector.CompletionRequest{
 		Prompt:       chosen.Prompt,
@@ -756,6 +793,15 @@ func executeQuerySession(
 	if err != nil {
 		return map[string]any{"status": "error", "exit_code": exitRuntimeError, "error": err.Error()}, exitRuntimeError
 	}
+	if didSameTurnSeed {
+		comp.ReusedKVTokens = seedReused
+		if comp.TotalPromptToks > seedReused {
+			comp.NewPrefillToks = comp.TotalPromptToks - seedReused
+		} else {
+			comp.NewPrefillToks = 0
+		}
+		comp.TTFTMs = seedTTFTMs + comp.TTFTMs
+	}
 
 	// Stage 4: Commit verified post-execution L0 slot lease, optional GGSQ slot snapshot, and deduplicated L1/L2 `.skkv` manifests!
 	blocks := kvtier.ComputeChainedBlockHashes(salt, chosen.PromptTokens, 16)
@@ -764,12 +810,20 @@ func executeQuerySession(
 		candSnapName := fmt.Sprintf("sk_slot%d_%s.bin", comp.SlotID, blocks[len(blocks)-1][:12])
 		if sErr := rt.SaveSlotKV(ctx, comp.SlotID, candSnapName); sErr == nil {
 			savedSnap = candSnapName
+		} else if strings.Contains(sErr.Error(), "status 501") || strings.Contains(sErr.Error(), "not_supported_error") {
+			caps.SlotSaveSupported = false
+			if warmCaps != nil {
+				warmCaps.SlotSaveSupported = false
+			}
 		}
 	}
 
 	if comp.SlotID >= 0 {
 		if ep, sErr := mgr.BeginSlotStaging(comp.SlotID); sErr == nil {
 			_ = mgr.CommitSlotReady(comp.SlotID, ep, salt, chosen.PromptTokens, savedSnap, chosen.AdmittedFactDigests)
+			if didSameTurnSeed && zATokLen > 0 {
+				mgr.SetSlotAnchoredPrefix(comp.SlotID, zATokLen)
+			}
 		}
 	}
 
@@ -839,7 +893,9 @@ func executeQuerySession(
 		hint.zoneASnap = savedSnap
 	}
 	hint.mu.Unlock()
-	_ = persistTierStateLocked(workdir, mgr, hint)
+	if !deferPersist {
+		_ = persistTierStateLocked(workdir, mgr, hint)
+	}
 
 	e2eMs := float64(time.Since(t0).Microseconds()) / 1000.0
 	resp := map[string]any{
@@ -1053,8 +1109,16 @@ func cmdRPC(args []string) int {
 		}
 		return nil
 	}
+	tierDirty := false
+	flushTierIfDirty := func() {
+		if tierDirty {
+			_ = persistTierStateLocked(*workdir, mgr, hint)
+			tierDirty = false
+		}
+	}
 	_ = reloadIndex()
 	defer func() {
+		flushTierIfDirty()
 		if mIdx != nil {
 			_ = mIdx.Close()
 		}
@@ -1125,12 +1189,14 @@ func cmdRPC(args []string) int {
 		case "ping":
 			writeJSON(map[string]any{"id": req.ID, "status": "ok", "engine": "sakiyomi", "version": engineVersion})
 		case "reload":
+			flushTierIfDirty()
 			if rErr := reloadIndex(); rErr != nil {
 				writeJSON(map[string]any{"id": req.ID, "status": "error", "error": rErr.Error()})
 			} else {
 				writeJSON(map[string]any{"id": req.ID, "status": "ok", "records": len(ledger.Records)})
 			}
 		case "tiers":
+			flushTierIfDirty()
 			st := mgr.SnapshotStatus()
 			st["id"] = req.ID
 			st["status"] = "ok"
@@ -1268,11 +1334,13 @@ func cmdRPC(args []string) int {
 			resMap, _ := executeQuerySession(
 				ctx, *workdir, req.Query, req.Budget, req.Format, *llamaURL, *device, *allowRemote,
 				req.MaxToks, req.ValidAt, req.KnownSeq, req.Scope, req.TopK, false,
-				rt, &spec, &hw, mgr, hint, ledger, mIdx,
+				rt, &spec, &hw, &caps, mgr, hint, ledger, mIdx, true,
 			)
+			tierDirty = true
 			resMap["id"] = req.ID
 			writeJSON(resMap)
 		case "quit", "exit":
+			flushTierIfDirty()
 			writeJSON(map[string]any{"id": req.ID, "status": "bye"})
 			return exitOK
 		default:
