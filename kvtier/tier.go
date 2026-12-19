@@ -92,17 +92,21 @@ func ComputeChainedBlockHashes(salt ExecutionSalt, tokens []int32, blockSize int
 
 // SlotLease models a physical GPU VRAM slot with monotonic epoch isolation against TOCTOU late callbacks.
 type SlotLease struct {
-	SlotID           int            `json:"slot_id"`
-	State            LifecycleState `json:"state"`
-	Epoch            uint64         `json:"epoch"`
-	SaltHash         string         `json:"salt_hash"`
-	Tokens           []int32        `json:"tokens,omitempty"`
-	BlockHashes      []string       `json:"block_hashes,omitempty"`
-	FactDigests      []string       `json:"fact_digests,omitempty"`
-	SnapshotFile     string         `json:"snapshot_file,omitempty"`
-	PendingErase     bool           `json:"pending_erase,omitempty"`
-	QuarantineReason string         `json:"quarantine_reason,omitempty"`
-	UpdatedAtUnixMs  int64          `json:"updated_at_unix_ms"`
+	SlotID            int            `json:"slot_id"`
+	State             LifecycleState `json:"state"`
+	Epoch             uint64         `json:"epoch"`
+	SaltHash          string         `json:"salt_hash"`
+	Tokens            []int32        `json:"tokens,omitempty"`
+	AnchoredPrefixLen int            `json:"anchored_prefix_len,omitempty"`
+	prevTokens        []int32
+	prevAnchoredLen   int
+	prevSaltHash      string
+	BlockHashes       []string `json:"block_hashes,omitempty"`
+	FactDigests       []string `json:"fact_digests,omitempty"`
+	SnapshotFile      string   `json:"snapshot_file,omitempty"`
+	PendingErase      bool     `json:"pending_erase,omitempty"`
+	QuarantineReason  string   `json:"quarantine_reason,omitempty"`
+	UpdatedAtUnixMs   int64    `json:"updated_at_unix_ms"`
 }
 
 // TierRecord stores a verified KV block or whole-slot checkpoint manifest in L1 DRAM or L2 NVMe.
@@ -136,6 +140,8 @@ type ResidencyMatch struct {
 	L1SnapshotFile   string   `json:"l1_snapshot_file,omitempty"`
 	L2SnapshotFile   string   `json:"l2_snapshot_file,omitempty"`
 	IdleSlotID       int      `json:"idle_slot_id"`
+	EmptySlotID      int      `json:"empty_slot_id"`
+	LRUEvictSlotID   int      `json:"lru_evict_slot_id"`
 	MatchedBlocksL1  []string `json:"matched_blocks_l1,omitempty"`
 	MatchedBlocksL2  []string `json:"matched_blocks_l2,omitempty"`
 }
@@ -217,9 +223,11 @@ func (m *Manager) RestorePersistedSlot(lease SlotLease, salt ExecutionSalt) {
 	sl.FactDigests = append([]string(nil), lease.FactDigests...)
 	if lease.State == StateReady && len(lease.Tokens) > 0 {
 		sl.Tokens = append([]int32(nil), lease.Tokens...)
+		sl.AnchoredPrefixLen = lease.AnchoredPrefixLen
 		sl.BlockHashes = ComputeChainedBlockHashes(salt, sl.Tokens, m.blockSize)
 	} else {
 		sl.Tokens = nil
+		sl.AnchoredPrefixLen = 0
 		sl.BlockHashes = nil
 		if sl.State == StateStaging {
 			sl.State = StateAbsent
@@ -286,8 +294,12 @@ func (m *Manager) BeginSlotStaging(slotID int) (uint64, error) {
 		return 0, fmt.Errorf("kvtier: slot %d is QUARANTINED (%s); physical erase required before reuse", slotID, sl.QuarantineReason)
 	}
 	sl.Epoch++
+	sl.prevTokens = sl.Tokens
+	sl.prevAnchoredLen = sl.AnchoredPrefixLen
+	sl.prevSaltHash = sl.SaltHash
 	sl.State = StateStaging
 	sl.Tokens = nil
+	sl.AnchoredPrefixLen = 0
 	sl.BlockHashes = nil
 	sl.FactDigests = nil
 	sl.UpdatedAtUnixMs = time.Now().UnixMilli()
@@ -321,8 +333,12 @@ func (m *Manager) ClaimIdleStagingSlot(excludeSlotID int) (slotID int, epoch uin
 	}
 	sl := m.slots[target]
 	sl.Epoch++
+	sl.prevTokens = sl.Tokens
+	sl.prevAnchoredLen = sl.AnchoredPrefixLen
+	sl.prevSaltHash = sl.SaltHash
 	sl.State = StateStaging
 	sl.Tokens = nil
+	sl.AnchoredPrefixLen = 0
 	sl.BlockHashes = nil
 	sl.FactDigests = nil
 	sl.UpdatedAtUnixMs = time.Now().UnixMilli()
@@ -363,11 +379,23 @@ func (m *Manager) CommitSlotReady(slotID int, epoch uint64, salt ExecutionSalt, 
 		return fmt.Errorf("kvtier: stale or mismatched slot epoch (got %d in state %s, current %d)", epoch, sl.State, sl.Epoch)
 	}
 	saltDigest := salt.Digest()
+	newSaltHex := hex.EncodeToString(saltDigest[:16])
 	tokCopy := make([]int32, len(tokens))
 	copy(tokCopy, tokens)
+	preservedAnchor := 0
+	if sl.prevAnchoredLen > 0 && sl.prevSaltHash == newSaltHex && commonPrefixLen(sl.prevTokens, tokCopy) >= sl.prevAnchoredLen-4 {
+		preservedAnchor = sl.prevAnchoredLen
+		if preservedAnchor > len(tokCopy) {
+			preservedAnchor = len(tokCopy)
+		}
+	}
+	sl.prevTokens = nil
+	sl.prevAnchoredLen = 0
+	sl.prevSaltHash = ""
 	sl.State = StateReady
-	sl.SaltHash = hex.EncodeToString(saltDigest[:16])
+	sl.SaltHash = newSaltHex
 	sl.Tokens = tokCopy
+	sl.AnchoredPrefixLen = preservedAnchor
 	sl.BlockHashes = ComputeChainedBlockHashes(salt, tokCopy, m.blockSize)
 	sl.SnapshotFile = snapshotFile
 	if len(factDigests) > 0 {
@@ -410,6 +438,7 @@ func (m *Manager) ResetSlotAfterErase(slotID int) (uint64, error) {
 	sl.PendingErase = false
 	sl.SaltHash = ""
 	sl.Tokens = nil
+	sl.AnchoredPrefixLen = 0
 	sl.BlockHashes = nil
 	sl.FactDigests = nil
 	sl.SnapshotFile = ""
@@ -847,6 +876,78 @@ func (m *Manager) PromoteL2ToL1(salt ExecutionSalt, blockHash string) error {
 	return nil
 }
 
+// HasAnyResidentBlocks reports in O(slots) whether L0, L1, or L2 holds any READY prefix entries for fast cold-path skipping.
+func (m *Manager) HasAnyResidentBlocks() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.l1Records) > 0 || len(m.l2Records) > 0 {
+		return true
+	}
+	for _, sl := range m.slots {
+		if sl.State == StateReady && len(sl.Tokens) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// HasL1Block reports whether a content-addressed `blockHash` is already READY in L1 DRAM for `salt`.
+func (m *Manager) HasL1Block(salt ExecutionSalt, blockHash string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	r, ok := m.l1Records[blockHash]
+	if !ok || r.State != StateReady {
+		return false
+	}
+	sd := salt.Digest()
+	return r.SaltHash == hex.EncodeToString(sd[:16])
+}
+
+// HasL2Block reports whether a content-addressed `blockHash` is already READY on L2 NVMe for `salt` (avoiding redundant fsyncs).
+func (m *Manager) HasL2Block(salt ExecutionSalt, blockHash string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	r, ok := m.l2Records[blockHash]
+	if !ok || r.State != StateReady || r.DiskPath == "" {
+		return false
+	}
+	sd := salt.Digest()
+	return r.SaltHash == hex.EncodeToString(sd[:16])
+}
+
+// SetSlotAnchoredPrefix records that a BPE-exact `n_predict=0` recurrent boundary checkpoint was planted at `prefixLen` on `slotID`.
+func (m *Manager) SetSlotAnchoredPrefix(slotID int, prefixLen int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if slotID < 0 || slotID >= len(m.slots) {
+		return
+	}
+	if prefixLen > m.slots[slotID].AnchoredPrefixLen {
+		m.slots[slotID].AnchoredPrefixLen = prefixLen
+	}
+}
+
+// HasZoneACheckpoint checks whether `slotID` already holds an `n_predict=0` boundary checkpoint matching `zoneATokens`.
+func (m *Manager) HasZoneACheckpoint(slotID int, salt ExecutionSalt, zoneATokens []int32) bool {
+	if len(zoneATokens) == 0 {
+		return true
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if slotID < 0 || slotID >= len(m.slots) {
+		return false
+	}
+	sl := m.slots[slotID]
+	if sl.State != StateReady {
+		return false
+	}
+	saltDigest := salt.Digest()
+	if sl.SaltHash != hex.EncodeToString(saltDigest[:16]) {
+		return false
+	}
+	return sl.AnchoredPrefixLen >= len(zoneATokens)-4 && commonPrefixLen(sl.Tokens, zoneATokens) >= len(zoneATokens)-4
+}
+
 // MatchBestPrefix inspects live L0 slots, L1 DRAM blocks, and L2 NVMe blocks read-only without mutating S3-FIFO hit counters.
 func (m *Manager) MatchBestPrefix(salt ExecutionSalt, tokens []int32) ResidencyMatch {
 	m.mu.RLock()
@@ -855,15 +956,18 @@ func (m *Manager) MatchBestPrefix(salt ExecutionSalt, tokens []int32) ResidencyM
 	saltDigest := salt.Digest()
 	saltHex := hex.EncodeToString(saltDigest[:16])
 	res := ResidencyMatch{
-		TotalTokens:  len(tokens),
-		BlockSize:    m.blockSize,
-		BestL0SlotID: -1,
-		IdleSlotID:   -1,
+		TotalTokens:    len(tokens),
+		BlockSize:      m.blockSize,
+		BestL0SlotID:   -1,
+		IdleSlotID:     -1,
+		EmptySlotID:    -1,
+		LRUEvictSlotID: -1,
 	}
 
 	// 1. Inspect L0 VRAM slots (exact token-by-token contiguous causal LCP on READY matching-salt slots).
 	for _, sl := range m.slots {
-		if sl.State == StateAbsent && !sl.PendingErase && res.IdleSlotID == -1 {
+		if sl.State == StateAbsent && !sl.PendingErase && res.EmptySlotID == -1 {
+			res.EmptySlotID = sl.SlotID
 			res.IdleSlotID = sl.SlotID
 		}
 		if sl.State != StateReady || sl.SaltHash != saltHex {
@@ -876,13 +980,23 @@ func (m *Manager) MatchBestPrefix(salt ExecutionSalt, tokens []int32) ResidencyM
 			res.BestL0SlotEpoch = sl.Epoch
 		}
 	}
-	if res.IdleSlotID == -1 {
-		minTok := int(^uint(0) >> 1)
-		for _, sl := range m.slots {
-			if sl.State == StateReady && !sl.PendingErase && sl.SlotID != res.BestL0SlotID && len(sl.Tokens) < minTok {
+	oldestTs := int64(^uint64(0) >> 1)
+	minTok := int(^uint(0) >> 1)
+	for _, sl := range m.slots {
+		if sl.State != StateReady || sl.PendingErase {
+			continue
+		}
+		if sl.SlotID != res.BestL0SlotID {
+			if sl.UpdatedAtUnixMs < oldestTs || (sl.UpdatedAtUnixMs == oldestTs && len(sl.Tokens) < minTok) {
+				oldestTs = sl.UpdatedAtUnixMs
 				minTok = len(sl.Tokens)
-				res.IdleSlotID = sl.SlotID
+				res.LRUEvictSlotID = sl.SlotID
 			}
+		}
+	}
+	if res.IdleSlotID == -1 {
+		if res.LRUEvictSlotID >= 0 {
+			res.IdleSlotID = res.LRUEvictSlotID
 		}
 	}
 

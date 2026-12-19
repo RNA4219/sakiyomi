@@ -11,24 +11,25 @@ import (
 
 // PlanCandidate represents one evaluated point along the 11-step context budget ladder.
 type PlanCandidate struct {
-	BudgetTokens        int                     `json:"budget_tokens"` // -1 = Full
-	Format              RenderFormat            `json:"format"`
-	AdmittedFactCount   int                     `json:"admitted_fact_count"`
-	TotalClosedFacts    int                     `json:"total_closed_facts"`
-	WithheldFactIDs     []string                `json:"withheld_fact_ids,omitempty"`
-	AdmittedFactDigests []string                `json:"admitted_fact_digests,omitempty"`
-	EvidenceTokens      int                     `json:"evidence_tokens"`
-	TotalPromptTokens   int                     `json:"total_prompt_tokens"` // T_total
-	ReusableKVTokens    int                     `json:"reusable_kv_tokens"`  // T_reuse
-	NewPrefillTokens    int                     `json:"new_prefill_tokens"`  // T_new
-	TargetSlotID        int                     `json:"target_slot_id"`
+	BudgetTokens        int                      `json:"budget_tokens"` // -1 = Full
+	Format              RenderFormat             `json:"format"`
+	AdmittedFactCount   int                      `json:"admitted_fact_count"`
+	TotalClosedFacts    int                      `json:"total_closed_facts"`
+	WithheldFactIDs     []string                 `json:"withheld_fact_ids,omitempty"`
+	AdmittedFactDigests []string                 `json:"admitted_fact_digests,omitempty"`
+	EvidenceTokens      int                      `json:"evidence_tokens"`
+	TotalPromptTokens   int                      `json:"total_prompt_tokens"` // T_total
+	ReusableKVTokens    int                      `json:"reusable_kv_tokens"`  // T_reuse
+	NewPrefillTokens    int                      `json:"new_prefill_tokens"`  // T_new
+	TargetSlotID        int                      `json:"target_slot_id"`
 	BreakEven           kvtier.BreakEvenDecision `json:"breakeven"`
-	EstimatedAccuracy   float64                 `json:"estimated_accuracy"`
-	EstimatedTotalJoule float64                 `json:"estimated_total_joules"`
-	EstimatedJCA        float64                 `json:"estimated_joules_per_correct"`
-	ZoneAPrefixWrapped  string                  `json:"-"`
-	Prompt              string                  `json:"prompt,omitempty"`
-	PromptTokens        []int32                 `json:"-"`
+	EstimatedAccuracy   float64                  `json:"estimated_accuracy"`
+	EstimatedTotalJoule float64                  `json:"estimated_total_joules"`
+	EstimatedJCA        float64                  `json:"estimated_joules_per_correct"`
+	ZoneAPrefixWrapped  string                   `json:"-"`
+	ZoneAPrefixTokens   []int32                  `json:"-"`
+	Prompt              string                   `json:"prompt,omitempty"`
+	PromptTokens        []int32                  `json:"-"`
 }
 
 // DinkelbachPlanOutput contains the optimal fractional `Joules / Correct Answer` plan and convergence trace.
@@ -72,35 +73,55 @@ func OptimizeDinkelbachJCA(
 	}
 
 	totalFacts := len(closedFacts)
-	// Information-theoretic rank-discounted utility (Zipf/DCG decay over RankedGroups):
-	// Top-ranked equivalence groups carry dominant answer probability mass, whereas rank-20..90 tail distractors
-	// contribute rapidly diminishing marginal recall (<1%) while incurring prefill Joules, decode KV bandwidth tax,
-	// and Lost-in-the-Middle attention dilution.
-	maxSeedScore := 0.0
-	for _, g := range prep.RankedGroups {
-		if g.MaxScore > maxSeedScore {
-			maxSeedScore = g.MaxScore
-		}
+	// Calibrated concise decode steps for automatic multi-budget JCA planning (CONTRA-038):
+	// CanonicalSystemPreamble bounds answers to `<= 25 words` (~16-24 tokens); passing an uncalibrated `max_tokens` ceiling
+	// (72..160) inflates additive decode energy (~400 J) and biases Dinkelbach toward bloated distractor budgets.
+	effDecodeSteps := expectedDecodeSteps
+	if len(budgets) > 1 && effDecodeSteps > 22 {
+		effDecodeSteps = 22
 	}
+
+	// Information-theoretic rank-discounted utility with distractor noise cutoff (`rel < 0.24 -> u = 0` outside core entities):
+	maxSeedScore := prep.MaxSeedScore
 	if maxSeedScore <= 0 {
 		maxSeedScore = 1.0
 	}
 	groupUtility := make(map[string]float64, len(prep.RankedGroups))
+	isCoreKey := make(map[string]bool, len(prep.RankedGroups))
 	var totalInfoMass, coreInfoMass float64
+	coreTokNeed := 16
+	prep.mu.Lock()
+	dslLens := prep.GroupTokLen[FormatFactDSL]
+	prep.mu.Unlock()
+
 	for rankIdx, g := range prep.RankedGroups {
 		rel := g.MaxScore / maxSeedScore
-		if rel <= 0 {
-			rel = 0.25
+		if g.MaxScore == 0 && g.IsClosureRequired && rankIdx < 4 {
+			rel = 0.65
 		}
-		u := math.Pow(rel, 1.6) / math.Pow(1.0+0.65*float64(rankIdx), 1.45)
+		coreMember := prep.CoreEntitySet[g.PrimaryEntityKey] ||
+			rankIdx == 0 ||
+			(len(prep.CoreEntitySet) == 0 && rankIdx < 3 && rel >= 0.48) ||
+			(rankIdx < 3 && g.IsClosureRequired && rel >= 0.35)
+		var u float64
+		if coreMember {
+			effRel := math.Max(0.55, rel)
+			u = math.Pow(effRel, 1.30) / math.Pow(1.0+0.40*float64(rankIdx), 1.05)
+			isCoreKey[g.GroupKey] = true
+			coreInfoMass += u
+			if rankIdx < len(dslLens) {
+				coreTokNeed += dslLens[rankIdx]
+			}
+		} else if rel >= 0.32 && rankIdx < 5 {
+			u = 0.05 * math.Pow(rel, 2.0) / math.Pow(1.0+1.00*float64(rankIdx), 1.80)
+		} else {
+			u = 0.0
+		}
 		groupUtility[g.GroupKey] = u
 		totalInfoMass += u
-		if rankIdx < 6 && rel >= 0.40 {
-			coreInfoMass += u
-		}
 	}
 	if coreInfoMass <= 0 {
-		coreInfoMass = totalInfoMass
+		coreInfoMass = math.Max(1e-6, totalInfoMass)
 	}
 	if totalInfoMass <= 0 {
 		totalInfoMass = 1.0
@@ -170,18 +191,8 @@ func OptimizeDinkelbachJCA(
 		for _, g := range append(append([]EquivalenceGroup(nil), zA...), zB...) {
 			u := groupUtility[g.GroupKey]
 			totalCovered += u
-			rel := g.MaxScore / maxSeedScore
-			if rel <= 0 {
-				rel = 0.25
-			}
-			// Check if g is in the core high-relevance set
-			for rIdx, rg := range prep.RankedGroups {
-				if rg.GroupKey == g.GroupKey {
-					if rIdx < 6 && rel >= 0.40 {
-						coreCovered += u
-					}
-					break
-				}
+			if isCoreKey[g.GroupKey] {
+				coreCovered += u
 			}
 			for _, r := range g.Records {
 				admittedCount++
@@ -197,13 +208,14 @@ func OptimizeDinkelbachJCA(
 		} else {
 			coreCov := math.Min(1.0, coreCovered/math.Max(1e-9, coreInfoMass))
 			tailCov := math.Min(1.0, totalCovered/math.Max(1e-9, totalInfoMass))
-			effCov := 0.85*coreCov + 0.15*tailCov
-			// Lost-in-the-Middle attention dilution penalty beyond 1,024 evidence tokens.
+			effCov := 0.94*coreCov + 0.06*tailCov
+			// Lost-in-the-Middle distractor dilution penalty once evidence exceeds core cluster need + 128 tokens.
+			dilutionPivot := maxInt(512, coreTokNeed+128)
 			dilution := 0.0
-			if evTok > 1024 {
-				dilution = 0.018 * math.Log2(float64(evTok)/1024.0)
+			if evTok > dilutionPivot {
+				dilution = 0.024 * math.Log2(float64(evTok)/float64(dilutionPivot))
 			}
-			pCorrect = math.Max(0.05, math.Min(0.995, 0.08+0.915*math.Pow(effCov, 0.80)-dilution))
+			pCorrect = math.Max(0.05, math.Min(0.995, 0.08+0.915*math.Pow(effCov, 0.85)-dilution))
 		}
 
 		rawList = append(rawList, rawEval{
@@ -228,7 +240,7 @@ func OptimizeDinkelbachJCA(
 			maxAcc = r.pCorrect
 		}
 	}
-	qualityFloor := maxAcc * 0.97
+	qualityFloor := maxAcc * 0.945
 
 	ptBytes, _, _ := spec.BytesPerToken()
 	decodeBaseMs := hw.DecodeBaseMsPerToken
@@ -245,16 +257,54 @@ func OptimizeDinkelbachJCA(
 		if tierMgr != nil {
 			res = tierMgr.MatchBestPrefix(salt, r.toks)
 		} else {
-			res = kvtier.ResidencyMatch{BestL0SlotID: 0, IdleSlotID: 0}
+			res = kvtier.ResidencyMatch{BestL0SlotID: -1, IdleSlotID: 0, EmptySlotID: 0, LRUEvictSlotID: -1}
+		}
+
+		prep.mu.Lock()
+		boilerLen := len(prep.HeaderPrefixTokens[r.fmt])
+		prep.mu.Unlock()
+		if boilerLen <= 0 {
+			boilerLen = len(prep.BaseTokens) / 2
+		}
+
+		// Boilerplate-aware multi-slot topic-cluster routing (CONTRA-037):
+		// Require actual Zone-A evidence token overlap (`>= boilerLen + 12`) to claim an L0 affinity hit;
+		// otherwise allocate an ABSENT empty slot first (or recycle the oldest LRU non-matching slot)
+		// so universal system-preamble boilerplate never collapses an N-slot server onto Slot 0!
+		hasEvidenceAffinity := res.BestL0SlotID >= 0 && (res.L0ReusableTokens >= boilerLen+12 || (len(r.zA) == 0 && res.L0ReusableTokens > 0))
+		effL0Reuse := res.L0ReusableTokens
+		targetSlot := res.BestL0SlotID
+		if !hasEvidenceAffinity {
+			effL0Reuse = 0
+			if res.EmptySlotID >= 0 {
+				targetSlot = res.EmptySlotID
+			} else if res.LRUEvictSlotID >= 0 {
+				targetSlot = res.LRUEvictSlotID
+			} else if res.BestL0SlotID >= 0 {
+				// Single-slot server (`-np 1` e.g. DGX Spark) or only 1 READY slot: reuse that slot's boilerplate LCP!
+				effL0Reuse = res.L0ReusableTokens
+				targetSlot = res.BestL0SlotID
+			} else {
+				targetSlot = -1
+			}
+		}
+
+		effL1Reuse := res.L1ReusableTokens
+		if effL1Reuse < boilerLen+12 {
+			effL1Reuse = 0
+		}
+		effL2Reuse := res.L2ReusableTokens
+		if effL2Reuse < boilerLen+12 {
+			effL2Reuse = 0
 		}
 
 		be, bErr := kvtier.EvaluateBreakEven(spec, hw, kvtier.BreakEvenInput{
 			TotalTokens:             len(r.toks),
 			CompactFreshTokens:      len(r.toks),
-			L0ReusableTokens:        res.L0ReusableTokens,
-			L1ReusableTokens:        res.L1ReusableTokens,
-			L2ReusableTokens:        res.L2ReusableTokens,
-			ExpectedDecodeSteps:     expectedDecodeSteps,
+			L0ReusableTokens:        effL0Reuse,
+			L1ReusableTokens:        effL1Reuse,
+			L2ReusableTokens:        effL2Reuse,
+			ExpectedDecodeSteps:     effDecodeSteps,
 			SearchWindowMs:          2.0,
 			SpeculativeHitProb:      0.85,
 			UMAActiveDecodeConflict: umaActiveDecode,
@@ -265,12 +315,8 @@ func OptimizeDinkelbachJCA(
 			return DinkelbachPlanOutput{}, bErr
 		}
 
-		// Total system Joules for candidate r: exact prefill/restore Joules + full len(r.toks) decode KV bandwidth tax!
-		// Because each candidate pays KV read bandwidth proportional to its own `len(r.toks)`, bloated cached budgets
-		// automatically pay `(len(r_bloat) - len(r_compact)) * expectedDecodeSteps * ptBytes / hbmBW * DecodePowerWatts`
-		// relative to compact candidates in Dinkelbach root-finding, while strictly conserving T_total = T_reuse + T_new.
-		kvReadSec := (float64(expectedDecodeSteps) * float64(len(r.toks)) * ptBytes) / math.Max(1e9, hw.HBMBandwidthBytesPerS)
-		baseDecodeSec := float64(expectedDecodeSteps) * (decodeBaseMs / 1000.0)
+		kvReadSec := (float64(effDecodeSteps) * float64(len(r.toks)) * ptBytes) / math.Max(1e9, hw.HBMBandwidthBytesPerS)
+		baseDecodeSec := float64(effDecodeSteps) * (decodeBaseMs / 1000.0)
 		decodeJ := (baseDecodeSec + kvReadSec) * hw.DecodePowerWatts
 		totalJ := 0.02 + be.ChosenJoules + decodeJ
 		jca := totalJ / math.Max(0.01, r.pCorrect)
@@ -278,27 +324,35 @@ func OptimizeDinkelbachJCA(
 		rawJoules[idx] = totalJ
 		rawAcc[idx] = r.pCorrect
 
-		targetSlot := res.BestL0SlotID
 		if be.ChosenAction == kvtier.ActionRestoreL1 || be.ChosenAction == kvtier.ActionRestoreL2 || be.ChosenAction == kvtier.ActionPreWarmSlot {
 			if res.IdleSlotID >= 0 {
 				targetSlot = res.IdleSlotID
 			}
 		}
-		if targetSlot < 0 {
-			if res.IdleSlotID >= 0 {
-				targetSlot = res.IdleSlotID
-			} else {
-				targetSlot = -1 // let server scheduler pick least-busy slot rather than clobbering slot 0!
-			}
-		}
 
 		zoneAWrapped := ""
 		if len(r.zA) > 0 {
-			nextDelimiter := "\n[QUERY]\n"
-			if len(r.zB) > 0 {
-				nextDelimiter = "[ZONE_B:ADAPTIVE_DELTA]\n"
+			coreZA := make([]EquivalenceGroup, 0, len(r.zA))
+			for _, g := range r.zA {
+				if isCoreKey[g.GroupKey] {
+					coreZA = append(coreZA, g)
+				} else {
+					break
+				}
 			}
-			zoneAWrapped = prep.Envelope.WrapPrefix(RenderZoneAPrefixOnly(r.zA, r.fmt) + nextDelimiter)
+			if len(coreZA) == 0 {
+				coreZA = r.zA
+			}
+			if len(coreZA) == len(r.zA) {
+				nextDelimiter := "\n[QUERY]\n"
+				if len(r.zB) > 0 {
+					nextDelimiter = "[ZONE_B:ADAPTIVE_DELTA]\n"
+				}
+				zoneAWrapped = prep.Envelope.WrapPrefix(RenderZoneAPrefixOnly(coreZA, r.fmt) + nextDelimiter)
+			} else {
+				// Core head prefix ends cleanly before supplemental tail groups inside Zone A!
+				zoneAWrapped = prep.Envelope.WrapPrefix(RenderZoneAPrefixOnly(coreZA, r.fmt))
+			}
 		}
 
 		candidates = append(candidates, PlanCandidate{
@@ -355,6 +409,12 @@ func OptimizeDinkelbachJCA(
 			break
 		}
 		lambda = newLambda
+	}
+
+	if candidates[bestIdx].ZoneAPrefixWrapped != "" {
+		if zToks, zErr := rt.Tokenize(ctx, candidates[bestIdx].ZoneAPrefixWrapped, true); zErr == nil {
+			candidates[bestIdx].ZoneAPrefixTokens = zToks
+		}
 	}
 
 	return DinkelbachPlanOutput{

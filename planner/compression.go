@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/RNA4219/sakiyomi/connector"
 	"github.com/RNA4219/sakiyomi/kvtier"
@@ -31,11 +32,13 @@ const CanonicalSystemPreamble = "You are a precise grounded reasoning assistant.
 // EquivalenceGroup groups indivisible rule->exception and chronological chains whose internal relative order
 // must NEVER be inverted during KV prefix-trie reordering.
 type EquivalenceGroup struct {
-	GroupKey         string             `json:"group_key"`
-	Records          []store.FactRecord `json:"records"`
-	Volatility       float64            `json:"volatility"`
-	MaxScore         float64            `json:"max_score"`
-	IsImmutableZoneA bool               `json:"is_immutable_zone_a"`
+	GroupKey          string             `json:"group_key"`
+	PrimaryEntityKey  string             `json:"primary_entity_key,omitempty"`
+	Records           []store.FactRecord `json:"records"`
+	Volatility        float64            `json:"volatility"`
+	MaxScore          float64            `json:"max_score"`
+	IsImmutableZoneA  bool               `json:"is_immutable_zone_a"`
+	IsClosureRequired bool               `json:"is_closure_required,omitempty"`
 }
 
 // BuildEquivalenceGroups partitions closed facts into indivisible semantic groups and orders each group internally
@@ -100,15 +103,29 @@ func BuildEquivalenceGroups(records []store.FactRecord, scoreByDigest map[string
 	}
 	sort.Ints(rootKeys)
 
+	referencedBase := make(map[string]bool)
+	for _, r := range records {
+		if r.ExceptionOf != "" {
+			referencedBase[r.ExceptionOf] = true
+		}
+		for _, dep := range r.DependsOn {
+			referencedBase[dep] = true
+		}
+	}
+
 	groups := make([]EquivalenceGroup, 0, len(buckets))
 	for _, rk := range rootKeys {
 		members := topologicalOrderGroupMembers(buckets[rk])
 		maxVol := 0.0
 		maxSc := 0.0
+		closureReq := len(members) > 1
 		var digests []string
 		for _, m := range members {
 			if m.Volatility > maxVol {
 				maxVol = m.Volatility
+			}
+			if m.ExceptionOf != "" || len(m.DependsOn) > 0 || referencedBase[m.FactID] {
+				closureReq = true
 			}
 			if scoreByDigest != nil {
 				if sc := scoreByDigest[m.RevisionDigest]; sc > maxSc {
@@ -117,12 +134,18 @@ func BuildEquivalenceGroups(records []store.FactRecord, scoreByDigest map[string
 			}
 			digests = append(digests, m.RevisionDigest)
 		}
+		entKey := ""
+		if len(members) > 0 {
+			entKey = strings.ToLower(strings.TrimSpace(members[0].Entity))
+		}
 		groups = append(groups, EquivalenceGroup{
-			GroupKey:         strings.Join(digests, "+"),
-			Records:          members,
-			Volatility:       maxVol,
-			MaxScore:         maxSc,
-			IsImmutableZoneA: maxVol <= 0.35,
+			GroupKey:          strings.Join(digests, "+"),
+			PrimaryEntityKey:  entKey,
+			Records:           members,
+			Volatility:        maxVol,
+			MaxScore:          maxSc,
+			IsImmutableZoneA:  maxVol <= 0.35,
+			IsClosureRequired: closureReq,
 		})
 	}
 	return groups
@@ -372,19 +395,104 @@ func RenderTwoZonePrompt(zoneA, zoneB []EquivalenceGroup, query string, format R
 	return ev, CanonicalSystemPreamble + "\n\n" + body
 }
 
-// PreparedFormatCache pre-tokenizes each EquivalenceGroup ONCE per format (`O(|formats| * G)` total `/tokenize` calls!),
-// eliminating the `O(|budgets| * |formats| * G^3)` HTTP RPC explosion while verifying final prompts whole-string.
+// PreparedFormatCache pre-tokenizes EquivalenceGroups concurrently (`O(G)` total `/tokenize` calls with in-memory token reuse),
+// eliminating sequential HTTP `/tokenize` waterfalls and cross-turn format-switching KV invalidation.
 type PreparedFormatCache struct {
-	Envelope      connector.ChatEnvelope
-	BasePrompt    string
-	BaseTokens    []int32
-	RankedGroups  []EquivalenceGroup
-	GroupTokLen   map[RenderFormat][]int
-	HeaderOverhead map[RenderFormat]int
+	mu                 sync.Mutex
+	Envelope           connector.ChatEnvelope
+	BasePrompt         string
+	BaseTokens         []int32
+	RankedGroups       []EquivalenceGroup
+	MaxSeedScore       float64
+	CoreEntitySet      map[string]bool
+	GroupTokLen        map[RenderFormat][]int
+	GroupBodyByKey     map[RenderFormat]map[string][]int32
+	HeaderOverhead     map[RenderFormat]int
+	HeaderPrefixTokens map[RenderFormat][]int32
 }
 
-// PrepareFormatTokenCache resolves the server's exact `ChatEnvelope` (`POST /apply-template`) and measures
-// per-group token lengths once per candidate format.
+func populateFormatTokensConcurrent(
+	ctx context.Context,
+	rt connector.Runtime,
+	cache *PreparedFormatCache,
+	f RenderFormat,
+) error {
+	cache.mu.Lock()
+	if _, ok := cache.GroupTokLen[f]; ok {
+		cache.mu.Unlock()
+		return nil
+	}
+	cache.mu.Unlock()
+
+	hStr := "[ZONE_A:CANONICAL_PREFIX]\n"
+	if f == FormatHeaderTSV {
+		hStr = "id\tentity\tattr\tpol\tvalue\tvalid\texc_of\trev\tnote\n[ZONE_A:CANONICAL_PREFIX]\n"
+	}
+	hToks, hErr := rt.Tokenize(ctx, hStr, false)
+	if hErr != nil {
+		return hErr
+	}
+	hdrPrefToks, hpErr := rt.Tokenize(ctx, cache.Envelope.WrapPrefix(hStr), true)
+	if hpErr != nil {
+		return hpErr
+	}
+
+	n := len(cache.RankedGroups)
+	arr := make([]int, n)
+	tokSlices := make([][]int32, n)
+
+	// Bounded 8-worker concurrent tokenization over HTTP keep-alive + in-process tokenCache.
+	const workers = 8
+	jobs := make(chan int, n)
+	for i := 0; i < n; i++ {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	var firstErr error
+	var errOnce sync.Once
+	wCount := workers
+	if n < wCount {
+		wCount = n
+	}
+	for w := 0; w < wCount; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				blk := RenderGroupBlock(cache.RankedGroups[idx], f)
+				t, tErr := rt.Tokenize(ctx, blk, false)
+				if tErr != nil {
+					errOnce.Do(func() { firstErr = tErr })
+					return
+				}
+				arr[idx] = len(t)
+				tokSlices[idx] = t
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+
+	byKey := make(map[string][]int32, n)
+	for i, g := range cache.RankedGroups {
+		byKey[g.GroupKey] = tokSlices[i]
+	}
+
+	cache.mu.Lock()
+	cache.HeaderOverhead[f] = len(hToks)
+	cache.HeaderPrefixTokens[f] = hdrPrefToks
+	cache.GroupTokLen[f] = arr
+	cache.GroupBodyByKey[f] = byKey
+	cache.mu.Unlock()
+	return nil
+}
+
+// PrepareFormatTokenCache resolves the server's exact `ChatEnvelope` (`POST /apply-template`) and concurrently pre-tokenizes
+// group blocks using sticky `FormatFactDSL` by default (lazily tokenizing secondary formats only on tight sub-256 budgets).
 func PrepareFormatTokenCache(
 	ctx context.Context,
 	rt connector.Runtime,
@@ -403,8 +511,18 @@ func PrepareFormatTokenCache(
 		return nil, err
 	}
 
+	qLower := strings.ToLower(query)
+	entityInQuery := func(ek string) bool {
+		return len(ek) >= 3 && strings.Contains(qLower, ek)
+	}
+
 	ranked := append([]EquivalenceGroup(nil), groups...)
 	sort.SliceStable(ranked, func(i, j int) bool {
+		ei := entityInQuery(ranked[i].PrimaryEntityKey)
+		ej := entityInQuery(ranked[j].PrimaryEntityKey)
+		if ei != ej {
+			return ei
+		}
 		if ranked[i].MaxScore != ranked[j].MaxScore {
 			return ranked[i].MaxScore > ranked[j].MaxScore
 		}
@@ -414,50 +532,56 @@ func PrepareFormatTokenCache(
 		return ranked[i].GroupKey < ranked[j].GroupKey
 	})
 
-	fmts := []RenderFormat{requestedFormat}
-	if requestedFormat == "" || requestedFormat == FormatAuto {
-		fmts = []RenderFormat{FormatFactDSL, FormatHeaderTSV, FormatCompactProse}
+	maxSc := 0.0
+	for _, g := range ranked {
+		if g.MaxScore > maxSc {
+			maxSc = g.MaxScore
+		}
 	}
-
-	gLens := make(map[RenderFormat][]int, len(fmts))
-	hdrCost := make(map[RenderFormat]int, len(fmts))
-	for _, f := range fmts {
-		hStr := "[ZONE_A:CANONICAL_PREFIX]\n"
-		if f == FormatHeaderTSV {
-			hStr = "id\tentity\tattr\tpol\tvalue\tvalid\texc_of\trev\tnote\n[ZONE_A:CANONICAL_PREFIX]\n"
+	if maxSc <= 0 {
+		maxSc = 1.0
+	}
+	coreEntities := make(map[string]bool)
+	for _, g := range ranked {
+		if entityInQuery(g.PrimaryEntityKey) {
+			coreEntities[g.PrimaryEntityKey] = true
 		}
-		hToks, hErr := rt.Tokenize(ctx, hStr, false)
-		if hErr != nil {
-			return nil, hErr
-		}
-		hdrCost[f] = len(hToks)
-
-		arr := make([]int, len(ranked))
-		for i, g := range ranked {
-			blk := RenderGroupBlock(g, f)
-			t, tErr := rt.Tokenize(ctx, blk, false)
-			if tErr != nil {
-				return nil, tErr
+	}
+	if len(coreEntities) == 0 {
+		for rIdx, g := range ranked {
+			rel := g.MaxScore / maxSc
+			if rIdx == 0 || (rIdx == 1 && rel >= 0.45) || (rIdx < 3 && g.IsClosureRequired) {
+				if g.PrimaryEntityKey != "" {
+					coreEntities[g.PrimaryEntityKey] = true
+				}
 			}
-			arr[i] = len(t)
 		}
-		gLens[f] = arr
 	}
 
-	return &PreparedFormatCache{
-		Envelope:       env,
-		BasePrompt:     basePrompt,
-		BaseTokens:     baseToks,
-		RankedGroups:   ranked,
-		GroupTokLen:    gLens,
-		HeaderOverhead: hdrCost,
-	}, nil
+	cache := &PreparedFormatCache{
+		Envelope:           env,
+		BasePrompt:         basePrompt,
+		BaseTokens:         baseToks,
+		RankedGroups:       ranked,
+		MaxSeedScore:       maxSc,
+		CoreEntitySet:      coreEntities,
+		GroupTokLen:        make(map[RenderFormat][]int, 3),
+		GroupBodyByKey:     make(map[RenderFormat]map[string][]int32, 3),
+		HeaderOverhead:     make(map[RenderFormat]int, 3),
+		HeaderPrefixTokens: make(map[RenderFormat][]int32, 3),
+	}
+
+	primaryFmt := requestedFormat
+	if primaryFmt == "" || primaryFmt == FormatAuto {
+		primaryFmt = FormatFactDSL
+	}
+	if err := populateFormatTokensConcurrent(ctx, rt, cache, primaryFmt); err != nil {
+		return nil, err
+	}
+	return cache, nil
 }
 
-// OrderZoneAByLiveResidency orders ALL admitted Zone A groups (with NO `len > 8` reset cliff!) so groups matching
-// live L0 VRAM (`1.0x`), L1 DRAM (`0.72x`), or L2 NVMe (`0.40x`) prefix trees come first without `[QUERY]` BPE bleed,
-// strictly prioritizing faster L0 over slower L1/L2 and breaking ties canonically by `(Volatility, GroupKey)`.
-func OrderZoneAByLiveResidency(
+func orderZoneAInMemory(
 	ctx context.Context,
 	rt connector.Runtime,
 	tierMgr *kvtier.Manager,
@@ -465,39 +589,65 @@ func OrderZoneAByLiveResidency(
 	env connector.ChatEnvelope,
 	zoneA []EquivalenceGroup,
 	format RenderFormat,
+	cache *PreparedFormatCache,
 ) []EquivalenceGroup {
 	if len(zoneA) <= 1 {
 		return append([]EquivalenceGroup(nil), zoneA...)
 	}
 	rem := append([]EquivalenceGroup(nil), zoneA...)
+	// Order core target-entity anchors first (canonically by Entity, Volatility, GroupKey) and relegate lower-relevance
+	// supplemental Zone-A groups to the end of Zone A so core prefixes stay invariant across budgets and turns!
 	sort.SliceStable(rem, func(i, j int) bool {
+		ci := cache != nil && (cache.CoreEntitySet[rem[i].PrimaryEntityKey] || rem[i].IsClosureRequired)
+		cj := cache != nil && (cache.CoreEntitySet[rem[j].PrimaryEntityKey] || rem[j].IsClosureRequired)
+		if ci != cj {
+			return ci
+		}
+		if ci && cj {
+			if rem[i].PrimaryEntityKey != rem[j].PrimaryEntityKey {
+				return rem[i].PrimaryEntityKey < rem[j].PrimaryEntityKey
+			}
+		} else if rem[i].MaxScore != rem[j].MaxScore {
+			return rem[i].MaxScore > rem[j].MaxScore
+		}
 		if rem[i].Volatility != rem[j].Volatility {
 			return rem[i].Volatility < rem[j].Volatility
 		}
 		return rem[i].GroupKey < rem[j].GroupKey
 	})
-	if tierMgr == nil {
+	if tierMgr == nil || !tierMgr.HasAnyResidentBlocks() {
 		return rem
 	}
 
-	// Fast check: if slot/tier state is completely cold at the root prefix, canonical order is already optimal (0 extra RPCs!).
-	rootPrefix := env.WrapPrefix(RenderZoneAPrefixOnly(rem[:1], format))
-	rootToks, rErr := rt.Tokenize(ctx, rootPrefix, true)
-	if rErr != nil {
-		return rem
+	var hdrToks []int32
+	var bodyMap map[string][]int32
+	if cache != nil {
+		cache.mu.Lock()
+		hdrToks = cache.HeaderPrefixTokens[format]
+		bodyMap = cache.GroupBodyByKey[format]
+		cache.mu.Unlock()
 	}
-	// Check whether ANY single candidate at position 0 has > header tokens of live KV match.
-	headerPrefix := env.WrapPrefix("[ZONE_A:CANONICAL_PREFIX]\n")
-	if format == FormatHeaderTSV {
-		headerPrefix = env.WrapPrefix("id\tentity\tattr\tpol\tvalue\tvalid\texc_of\trev\tnote\n[ZONE_A:CANONICAL_PREFIX]\n")
+	if len(hdrToks) == 0 {
+		headerPrefix := env.WrapPrefix("[ZONE_A:CANONICAL_PREFIX]\n")
+		if format == FormatHeaderTSV {
+			headerPrefix = env.WrapPrefix("id\tentity\tattr\tpol\tvalue\tvalid\texc_of\trev\tnote\n[ZONE_A:CANONICAL_PREFIX]\n")
+		}
+		var err error
+		hdrToks, err = rt.Tokenize(ctx, headerPrefix, true)
+		if err != nil {
+			return rem
+		}
 	}
-	hdrToks, _ := rt.Tokenize(ctx, headerPrefix, true)
 	hdrLen := len(hdrToks)
-	_ = rootToks
 
-	// Pre-tokenize each group's body once so iterative prefix extension concatenates in-memory token IDs in O(1) RPCs!
 	groupBodyToks := make([][]int32, len(rem))
 	for i, g := range rem {
+		if bodyMap != nil {
+			if cached, ok := bodyMap[g.GroupKey]; ok {
+				groupBodyToks[i] = cached
+				continue
+			}
+		}
 		t, err := rt.Tokenize(ctx, RenderGroupBlock(g, format), false)
 		if err != nil {
 			return rem
@@ -521,7 +671,6 @@ func OrderZoneAByLiveResidency(
 			trialToks = append(trialToks, groupBodyToks[i]...)
 			m := tierMgr.MatchBestPrefix(salt, trialToks)
 
-			// Tier-speed-weighted incremental reuse beyond hdrLen so L0 ALWAYS beats L1 and L1 ALWAYS beats L2!
 			l0Gain := float64(maxInt(0, m.L0ReusableTokens-hdrLen)) * 1.00
 			l1Gain := float64(maxInt(0, m.L1ReusableTokens-hdrLen)) * 0.72
 			l2Gain := float64(maxInt(0, m.L2ReusableTokens-hdrLen)) * 0.40
@@ -538,7 +687,6 @@ func OrderZoneAByLiveResidency(
 			}
 		}
 		if bestWeighted <= 0 {
-			// No further live KV extension matches: append remaining groups in canonical order immediately!
 			for i := range rem {
 				if !used[i] {
 					ordered = append(ordered, rem[i])
@@ -551,6 +699,20 @@ func OrderZoneAByLiveResidency(
 		curPrefixToks = append(curPrefixToks, groupBodyToks[bestIdx]...)
 	}
 	return ordered
+}
+
+// OrderZoneAByLiveResidency orders admitted Zone A groups so groups matching live L0 VRAM (`1.0x`), L1 DRAM (`0.72x`),
+// or L2 NVMe (`0.40x`) prefix trees come first without `[QUERY]` BPE bleed, tie-breaking canonically by `(Entity, Volatility, GroupKey)`.
+func OrderZoneAByLiveResidency(
+	ctx context.Context,
+	rt connector.Runtime,
+	tierMgr *kvtier.Manager,
+	salt kvtier.ExecutionSalt,
+	env connector.ChatEnvelope,
+	zoneA []EquivalenceGroup,
+	format RenderFormat,
+) []EquivalenceGroup {
+	return orderZoneAInMemory(ctx, rt, tierMgr, salt, env, zoneA, format, nil)
 }
 
 func maxInt(a, b int) int {
@@ -606,121 +768,145 @@ func SelectOptimalFormatAndGroups(
 		return FormatFactDSL, nil, nil, cache.BasePrompt, cache.BaseTokens, 0, dropped, nil
 	}
 
+	isAutoFmt := requestedFormat == "" || requestedFormat == FormatAuto
 	candidates := []RenderFormat{requestedFormat}
-	if requestedFormat == "" || requestedFormat == FormatAuto {
-		candidates = []RenderFormat{FormatFactDSL, FormatHeaderTSV, FormatCompactProse}
+	if isAutoFmt {
+		// Sticky canonical FormatFactDSL preserves cross-turn byte-0 KV prefix identity;
+		// only fall back to CompactProse on ultra-tight sub-192-token budgets if FactDSL fits 0 facts.
+		candidates = []RenderFormat{FormatFactDSL}
 	}
 
 	bestAdmittedCount := -1
 	bestWeightedNetPrefill := 1e18
 	bestTotalTok := int(^uint(0) >> 1)
 
-	for _, fmtCand := range candidates {
-		gToks := cache.GroupTokLen[fmtCand]
-		estUsed := cache.HeaderOverhead[fmtCand]
-		hasZoneB := false
-
-		var zA, zB []EquivalenceGroup
-		var keptIdx []int
-		var dropped []string
-
-		for idx, g := range cache.RankedGroups {
-			addEst := gToks[idx]
-			if !g.IsImmutableZoneA && !hasZoneB {
-				addEst += 8 // `[ZONE_B:ADAPTIVE_DELTA]\n` header allowance
+	evalFormatList := func(fmtList []RenderFormat) error {
+		for _, fmtCand := range fmtList {
+			if pErr := populateFormatTokensConcurrent(ctx, rt, cache, fmtCand); pErr != nil {
+				return pErr
 			}
-			if evidenceBudgetTokens > 0 && estUsed+addEst > evidenceBudgetTokens+4 {
-				for _, r := range g.Records {
+			cache.mu.Lock()
+			gToks := cache.GroupTokLen[fmtCand]
+			estUsed := cache.HeaderOverhead[fmtCand]
+			hdrLen := len(cache.HeaderPrefixTokens[fmtCand])
+			cache.mu.Unlock()
+			hasZoneB := false
+
+			var zA, zB []EquivalenceGroup
+			var keptIdx []int
+			var dropped []string
+
+			for idx, g := range cache.RankedGroups {
+				addEst := gToks[idx]
+				// Keep all immutable (`Volatility <= 0.35`) records inside Zone A (core anchors at head, supplemental at tail)
+				// and reserve `[ZONE_B:ADAPTIVE_DELTA]` strictly for volatile live patches (`Volatility > 0.35`).
+				inZoneA := g.IsImmutableZoneA
+				if !inZoneA && !hasZoneB {
+					addEst += 8 // `[ZONE_B:ADAPTIVE_DELTA]\n` header allowance
+				}
+				if evidenceBudgetTokens > 0 && estUsed+addEst > evidenceBudgetTokens+4 {
+					for _, r := range g.Records {
+						dropped = append(dropped, r.FactID)
+					}
+					continue
+				}
+				estUsed += addEst
+				if !inZoneA {
+					hasZoneB = true
+					zB = append(zB, g)
+				} else {
+					zA = append(zA, g)
+				}
+				keptIdx = append(keptIdx, idx)
+			}
+
+			// Order Zone A in-memory (`0` HTTP `/tokenize` RPCs!).
+			zAOrdered := orderZoneAInMemory(ctx, rt, tierMgr, salt, cache.Envelope, zA, fmtCand, cache)
+
+			// Exact whole-prompt chat-templated BPE verification (accounts for every cross-zone BPE merge!).
+			var candFull string
+			var candToks []int32
+			for {
+				_, userBody := RenderUserBody(zAOrdered, zB, query, fmtCand)
+				candFull = cache.Envelope.WrapPrompt(userBody)
+				candToks, err = rt.Tokenize(ctx, candFull, true)
+				if err != nil {
+					return err
+				}
+				evTok := maxInt(0, len(candToks)-baseCount)
+				if evidenceBudgetTokens < 0 || evTok <= evidenceBudgetTokens || len(keptIdx) == 0 {
+					break
+				}
+				lastIdx := keptIdx[len(keptIdx)-1]
+				keptIdx = keptIdx[:len(keptIdx)-1]
+				victimGroup := cache.RankedGroups[lastIdx]
+				for _, r := range victimGroup.Records {
 					dropped = append(dropped, r.FactID)
 				}
-				continue
+				zA = zA[:0]
+				zB = zB[:0]
+				for _, ki := range keptIdx {
+					gg := cache.RankedGroups[ki]
+					if gg.IsImmutableZoneA {
+						zA = append(zA, gg)
+					} else {
+						zB = append(zB, gg)
+					}
+				}
+				zAOrdered = orderZoneAInMemory(ctx, rt, tierMgr, salt, cache.Envelope, zA, fmtCand, cache)
 			}
-			estUsed += addEst
-			if !g.IsImmutableZoneA {
-				hasZoneB = true
-				zB = append(zB, g)
-			} else {
-				zA = append(zA, g)
-			}
-			keptIdx = append(keptIdx, idx)
-		}
 
-		// Order Zone A once against live L0/L1/L2 residency (0 RPCs on warm cache!).
-		zAOrdered := OrderZoneAByLiveResidency(ctx, rt, tierMgr, salt, cache.Envelope, zA, fmtCand)
+			admittedFacts := 0
+			for _, g := range zAOrdered {
+				admittedFacts += len(g.Records)
+			}
+			for _, g := range zB {
+				admittedFacts += len(g.Records)
+			}
 
-		// Exact whole-prompt chat-templated BPE verification (accounts for every cross-zone BPE merge!).
-		// If BPE boundary expansion pushed `evTok > evidenceBudgetTokens`, trim lowest-ranked group(s) fail-closed.
-		var candFull string
-		var candToks []int32
-		for {
-			_, userBody := RenderUserBody(zAOrdered, zB, query, fmtCand)
-			candFull = cache.Envelope.WrapPrompt(userBody)
-			candToks, err = rt.Tokenize(ctx, candFull, true)
-			if err != nil {
-				return "", nil, nil, "", nil, 0, nil, err
-			}
-			evTok := maxInt(0, len(candToks)-baseCount)
-			if evidenceBudgetTokens < 0 || evTok <= evidenceBudgetTokens || len(keptIdx) == 0 {
-				break
-			}
-			// Drop the lowest-ranked admitted group (last element of keptIdx) to enforce strict budget ceiling!
-			lastIdx := keptIdx[len(keptIdx)-1]
-			keptIdx = keptIdx[:len(keptIdx)-1]
-			victimGroup := cache.RankedGroups[lastIdx]
-			for _, r := range victimGroup.Records {
-				dropped = append(dropped, r.FactID)
-			}
-			zA = zA[:0]
-			zB = zB[:0]
-			for _, ki := range keptIdx {
-				gg := cache.RankedGroups[ki]
-				if gg.IsImmutableZoneA {
-					zA = append(zA, gg)
-				} else {
-					zB = append(zB, gg)
+			weightedNetPrefill := float64(len(candToks))
+			if tierMgr != nil {
+				m := tierMgr.MatchBestPrefix(salt, candToks)
+				effSaved := 0.0
+				if m.L0ReusableTokens >= hdrLen+12 {
+					effSaved = float64(m.L0ReusableTokens)
+				}
+				if s1 := float64(m.L1ReusableTokens) * 0.72; s1 > effSaved && m.L1ReusableTokens >= hdrLen+12 {
+					effSaved = s1
+				}
+				if s2 := float64(m.L2ReusableTokens) * 0.40; s2 > effSaved && m.L2ReusableTokens >= hdrLen+12 {
+					effSaved = s2
+				}
+				if float64(len(candToks))-effSaved < weightedNetPrefill {
+					weightedNetPrefill = float64(len(candToks)) - effSaved
 				}
 			}
-			zAOrdered = OrderZoneAByLiveResidency(ctx, rt, tierMgr, salt, cache.Envelope, zA, fmtCand)
-		}
 
-		admittedFacts := 0
-		for _, g := range zAOrdered {
-			admittedFacts += len(g.Records)
-		}
-		for _, g := range zB {
-			admittedFacts += len(g.Records)
-		}
-
-		// Score format candidate accounting for L0 (1.0x), L1 (0.72x), AND L2 (0.40x) KV reuse!
-		weightedNetPrefill := float64(len(candToks))
-		if tierMgr != nil {
-			m := tierMgr.MatchBestPrefix(salt, candToks)
-			effSaved := float64(m.L0ReusableTokens)
-			if s1 := float64(m.L1ReusableTokens) * 0.72; s1 > effSaved {
-				effSaved = s1
-			}
-			if s2 := float64(m.L2ReusableTokens) * 0.40; s2 > effSaved {
-				effSaved = s2
-			}
-			if float64(len(candToks))-effSaved < weightedNetPrefill {
-				weightedNetPrefill = float64(len(candToks)) - effSaved
+			if admittedFacts > bestAdmittedCount ||
+				(admittedFacts == bestAdmittedCount &&
+					(weightedNetPrefill < bestWeightedNetPrefill-1e-6 ||
+						(weightedNetPrefill <= bestWeightedNetPrefill+1e-6 && len(candToks) < bestTotalTok))) {
+				bestAdmittedCount = admittedFacts
+				bestWeightedNetPrefill = weightedNetPrefill
+				bestTotalTok = len(candToks)
+				chosenFormat = fmtCand
+				admittedZoneA = zAOrdered
+				admittedZoneB = zB
+				fullPrompt = candFull
+				fullTokens = candToks
+				evidenceTokens = maxInt(0, len(candToks)-baseCount)
+				withheldByBudget = dropped
 			}
 		}
+		return nil
+	}
 
-		if admittedFacts > bestAdmittedCount ||
-			(admittedFacts == bestAdmittedCount &&
-				(weightedNetPrefill < bestWeightedNetPrefill-1e-6 ||
-					( weightedNetPrefill <= bestWeightedNetPrefill+1e-6 && len(candToks) < bestTotalTok))) {
-			bestAdmittedCount = admittedFacts
-			bestWeightedNetPrefill = weightedNetPrefill
-			bestTotalTok = len(candToks)
-			chosenFormat = fmtCand
-			admittedZoneA = zAOrdered
-			admittedZoneB = zB
-			fullPrompt = candFull
-			fullTokens = candToks
-			evidenceTokens = maxInt(0, len(candToks)-baseCount)
-			withheldByBudget = dropped
+	if err := evalFormatList(candidates); err != nil {
+		return "", nil, nil, "", nil, 0, nil, err
+	}
+	if isAutoFmt && bestAdmittedCount == 0 && evidenceBudgetTokens > 0 && evidenceBudgetTokens <= 192 {
+		if err := evalFormatList([]RenderFormat{FormatCompactProse, FormatHeaderTSV}); err != nil {
+			return "", nil, nil, "", nil, 0, nil, err
 		}
 	}
 

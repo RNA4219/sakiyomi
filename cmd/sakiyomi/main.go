@@ -29,7 +29,7 @@ import (
 	"github.com/RNA4219/sakiyomi/store"
 )
 
-const engineVersion = "0.2.0"
+const engineVersion = "0.3.0"
 
 const (
 	exitOK               = 0
@@ -47,19 +47,20 @@ type persistedSlotMeta struct {
 }
 
 type persistedSlot struct {
-	SlotID           int                  `json:"slot_id"`
-	State            kvtier.LifecycleState `json:"state"`
-	Epoch            uint64               `json:"epoch"`
-	SaltHash         string               `json:"salt_hash"`
-	Scope            string               `json:"scope"`
-	ModelID          string               `json:"model_id"`
-	KVQuantization   string               `json:"kv_quantization"`
-	TemplateDigest   string               `json:"template_digest"`
-	SnapshotFile     string               `json:"snapshot_file,omitempty"`
-	PendingErase     bool                 `json:"pending_erase,omitempty"`
-	QuarantineReason string               `json:"quarantine_reason,omitempty"`
-	FactDigests      []string             `json:"fact_digests,omitempty"`
-	Tokens           []int32              `json:"tokens,omitempty"`
+	SlotID            int                   `json:"slot_id"`
+	State             kvtier.LifecycleState `json:"state"`
+	Epoch             uint64                `json:"epoch"`
+	SaltHash          string                `json:"salt_hash"`
+	Scope             string                `json:"scope"`
+	ModelID           string                `json:"model_id"`
+	KVQuantization    string                `json:"kv_quantization"`
+	TemplateDigest    string                `json:"template_digest"`
+	SnapshotFile      string                `json:"snapshot_file,omitempty"`
+	PendingErase      bool                  `json:"pending_erase,omitempty"`
+	QuarantineReason  string                `json:"quarantine_reason,omitempty"`
+	FactDigests       []string              `json:"fact_digests,omitempty"`
+	Tokens            []int32               `json:"tokens,omitempty"`
+	AnchoredPrefixLen int                   `json:"anchored_prefix_len,omitempty"`
 }
 
 type persistedTierState struct {
@@ -738,6 +739,11 @@ func executeQuerySession(
 		}
 	}
 
+	// Note: explicit `n_predict=0` Zone-A boundary pre-warming on Hybrid Recurrent SSMs is executed during
+	// inter-turn think-time via `sakiyomi prefetch` (`SpeculateDuringRetrieval`) so zero-think-time single-turn
+	// queries never pay an extra synchronous round-trip latency penalty.
+	zATokLen := len(chosen.ZoneAPrefixTokens)
+
 	comp, err := rt.CompleteWithSlot(ctx, connector.CompletionRequest{
 		Prompt:       chosen.Prompt,
 		PromptTokens: chosen.PromptTokens,
@@ -751,7 +757,7 @@ func executeQuerySession(
 		return map[string]any{"status": "error", "exit_code": exitRuntimeError, "error": err.Error()}, exitRuntimeError
 	}
 
-	// Stage 4: Commit verified post-execution L0 slot lease, optional GGSQ slot snapshot, and L1/L2 `.skkv` manifests!
+	// Stage 4: Commit verified post-execution L0 slot lease, optional GGSQ slot snapshot, and deduplicated L1/L2 `.skkv` manifests!
 	blocks := kvtier.ComputeChainedBlockHashes(salt, chosen.PromptTokens, 16)
 	savedSnap := ""
 	if caps.SlotSaveSupported && len(blocks) >= 4 && comp.SlotID >= 0 {
@@ -783,6 +789,19 @@ func executeQuerySession(
 	metaArgs = append(metaArgs, savedSnap)
 	metaArgs = append(metaArgs, chosen.AdmittedFactDigests...)
 
+	// Persist reusable Zone-A blocks (minimum 8 blocks when smaller) to L2 NVMe while skipping already-persisted CAS blocks
+	// so repeated queries and large Zone-B tails never pay redundant synchronous NTFS/ext4 `fsync` overhead!
+	l2BlockCap := len(blocks)
+	if zATokLen > 0 {
+		zABlocks := (zATokLen + 15) / 16
+		if zABlocks < 8 {
+			zABlocks = 8
+		}
+		if zABlocks < l2BlockCap {
+			l2BlockCap = zABlocks
+		}
+	}
+
 	for i, bh := range blocks {
 		start := i * 16
 		end := start + 16
@@ -790,10 +809,18 @@ func executeQuerySession(
 			break
 		}
 		slice := chosen.PromptTokens[start:end]
-		manifestStr := fmt.Sprintf(`{"parent":%q,"snapshot":%q,"est_kv_bytes":%d,"facts":%s}`, prevH, savedSnap, perBlockEstBytes, string(factJSON))
-		manifestBytes := []byte(manifestStr)
-		_, _ = mgr.PutL1Block(salt, bh, prevH, slice, manifestBytes, perBlockJ, metaArgs...)
-		_, _ = mgr.PutL2NVMeBlock(salt, bh, prevH, slice, manifestBytes, perBlockJ, metaArgs...)
+		needL1 := !mgr.HasL1Block(salt, bh)
+		needL2 := i < l2BlockCap && !mgr.HasL2Block(salt, bh)
+		if needL1 || needL2 {
+			manifestStr := fmt.Sprintf(`{"parent":%q,"snapshot":%q,"est_kv_bytes":%d,"facts":%s}`, prevH, savedSnap, perBlockEstBytes, string(factJSON))
+			manifestBytes := []byte(manifestStr)
+			if needL1 {
+				_, _ = mgr.PutL1Block(salt, bh, prevH, slice, manifestBytes, perBlockJ, metaArgs...)
+			}
+			if needL2 {
+				_, _ = mgr.PutL2NVMeBlock(salt, bh, prevH, slice, manifestBytes, perBlockJ, metaArgs...)
+			}
+		}
 		prevH = bh
 	}
 
@@ -1475,15 +1502,16 @@ func loadTierManager(
 					}
 					psSalt := buildCanonicalSalt(ps.ModelID, ps.KVQuantization, ps.TemplateDigest, ps.Scope)
 					mgr.RestorePersistedSlot(kvtier.SlotLease{
-						SlotID:           ps.SlotID,
-						State:            stVal,
-						Epoch:            ps.Epoch,
-						SaltHash:         ps.SaltHash,
-						Tokens:           ps.Tokens,
-						FactDigests:      ps.FactDigests,
-						SnapshotFile:     ps.SnapshotFile,
-						PendingErase:     ps.PendingErase,
-						QuarantineReason: ps.QuarantineReason,
+						SlotID:            ps.SlotID,
+						State:             stVal,
+						Epoch:             ps.Epoch,
+						SaltHash:          ps.SaltHash,
+						Tokens:            ps.Tokens,
+						AnchoredPrefixLen: ps.AnchoredPrefixLen,
+						FactDigests:       ps.FactDigests,
+						SnapshotFile:      ps.SnapshotFile,
+						PendingErase:      ps.PendingErase,
+						QuarantineReason:  ps.QuarantineReason,
 					}, psSalt)
 					hint.slotMeta[ps.SlotID] = persistedSlotMeta{
 						Scope:          ps.Scope,
@@ -1498,9 +1526,10 @@ func loadTierManager(
 		dirLock.Release()
 	}
 
-	// Reconcile persisted slot leases against live external `llama-server /slots` occupancy so external wipes never go undetected!
+	// Reconcile persisted slot leases against live external `llama-server /slots` occupancy ONLY when the server
+	// actually exposes per-slot prompt token telemetry (modern `llama-server` omits `n_prompt_tokens` from `GET /slots`).
 	if strings.TrimSpace(llamaURL) != "" && rt != nil {
-		if liveSlots, qErr := rt.QuerySlots(ctx); qErr == nil && len(liveSlots) > 0 {
+		if liveSlots, qErr := rt.QuerySlots(ctx); qErr == nil && len(liveSlots) > 0 && liveSlots[0].HasPromptTokenTelemetry {
 			liveCounts := make([]int, numSlots)
 			for _, ls := range liveSlots {
 				if ls.ID >= 0 && ls.ID < numSlots {
@@ -1535,19 +1564,20 @@ func persistTierStateLocked(workdir string, mgr *kvtier.Manager, hint *warmWorks
 		for _, l := range leases {
 			meta := hint.slotMeta[l.SlotID]
 			st.Slots = append(st.Slots, persistedSlot{
-				SlotID:           l.SlotID,
-				State:            l.State,
-				Epoch:            l.Epoch,
-				SaltHash:         l.SaltHash,
-				Scope:            meta.Scope,
-				ModelID:          meta.ModelID,
-				KVQuantization:   meta.KVQuantization,
-				TemplateDigest:   meta.TemplateDigest,
-				SnapshotFile:     l.SnapshotFile,
-				PendingErase:     l.PendingErase,
-				QuarantineReason: l.QuarantineReason,
-				FactDigests:      l.FactDigests,
-				Tokens:           l.Tokens,
+				SlotID:            l.SlotID,
+				State:             l.State,
+				Epoch:             l.Epoch,
+				SaltHash:          l.SaltHash,
+				Scope:             meta.Scope,
+				ModelID:           meta.ModelID,
+				KVQuantization:    meta.KVQuantization,
+				TemplateDigest:    meta.TemplateDigest,
+				SnapshotFile:      l.SnapshotFile,
+				PendingErase:      l.PendingErase,
+				QuarantineReason:  l.QuarantineReason,
+				FactDigests:       l.FactDigests,
+				Tokens:            l.Tokens,
+				AnchoredPrefixLen: l.AnchoredPrefixLen,
 			})
 		}
 		hint.mu.RUnlock()

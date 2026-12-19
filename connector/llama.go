@@ -33,12 +33,13 @@ var DefaultStopSequences = []string{
 
 // SlotStatus represents live telemetry for one inference server slot (`GET /slots`).
 type SlotStatus struct {
-	ID                     int  `json:"id"`
-	NCtx                   int  `json:"n_ctx"`
-	IsProcessing           bool `json:"is_processing"`
-	NPromptTokens          int  `json:"n_prompt_tokens"`
-	NPromptTokensProcessed int  `json:"n_prompt_tokens_processed"`
-	NPromptTokensCache     int  `json:"n_prompt_tokens_cache"`
+	ID                      int  `json:"id"`
+	NCtx                    int  `json:"n_ctx"`
+	IsProcessing            bool `json:"is_processing"`
+	NPromptTokens           int  `json:"n_prompt_tokens"`
+	NPromptTokensProcessed  int  `json:"n_prompt_tokens_processed"`
+	NPromptTokensCache      int  `json:"n_prompt_tokens_cache"`
+	HasPromptTokenTelemetry bool `json:"-"`
 }
 
 // RuntimeCapabilities summarizes dynamically probed capabilities of a target inference endpoint.
@@ -198,8 +199,8 @@ func NewLlamaServerClient(baseURL string, timeout time.Duration, allowRemote ...
 
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
-		MaxIdleConns:        16,
-		MaxIdleConnsPerHost: 16,
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 32,
 		IdleConnTimeout:     60 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
@@ -430,9 +431,29 @@ func (c *LlamaServerClient) QuerySlots(ctx context.Context) ([]SlotStatus, error
 	if c.urlErr != nil {
 		return nil, c.urlErr
 	}
-	var slots []SlotStatus
-	if err := c.getJSON(ctx, "/slots", &slots); err != nil {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/slots", nil)
+	if err != nil {
 		return nil, err
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
+	if readErr != nil {
+		return nil, readErr
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("connector: GET /slots returned status %d: %s", resp.StatusCode, string(raw))
+	}
+	var slots []SlotStatus
+	if err := json.Unmarshal(raw, &slots); err != nil {
+		return nil, err
+	}
+	hasTokTelemetry := bytes.Contains(raw, []byte(`"n_prompt_tokens"`)) || bytes.Contains(raw, []byte(`"n_prompt_tokens_cache"`))
+	for i := range slots {
+		slots[i].HasPromptTokenTelemetry = hasTokTelemetry
 	}
 	return slots, nil
 }
@@ -811,11 +832,12 @@ func (m *OfflineMockRuntime) QuerySlots(_ context.Context) ([]SlotStatus, error)
 	for i := 0; i < m.NumSlots; i++ {
 		toks := m.SlotTokens[i]
 		out[i] = SlotStatus{
-			ID:                 i,
-			NCtx:               49152,
-			IsProcessing:       i < m.ActiveDecodeSlots,
-			NPromptTokens:      len(toks),
-			NPromptTokensCache: len(toks),
+			ID:                      i,
+			NCtx:                    49152,
+			IsProcessing:            i < m.ActiveDecodeSlots,
+			NPromptTokens:           len(toks),
+			NPromptTokensCache:      len(toks),
+			HasPromptTokenTelemetry: true,
 		}
 	}
 	return out, nil

@@ -52,12 +52,12 @@ type PlanInput struct {
 }
 
 // PlanSelectiveUpdate computes the minimal safe KV invalidation and recomputation schedule:
-// 1. Salsa Early Cutoff: if execution salt AND rendered canonical tokens are identical, 0 KV blocks invalidate.
-// 2. Bounded Contiguous Window Repair (`edit_span + 32`): allowed ONLY on subspan-capable non-SSM runtimes when
-//    `PositionShiftDelta == 0` (zero RoPE phase shift), single contiguous edit span, `DownstreamTokens < 250`,
-//    AND trailing `[QUERY]` tokens are either inside the recomputed window or absent (`Semantic Shadowing` guard).
-//    Even when window repair is chosen, exact-prefix hashes from `divBlock` onward are invalidated in `tierMgr`!
-// 3. Fail-Closed Causal Suffix Truncation: prunes `tierMgr` (including sub-block tail slots) and re-prefills `[k_div*B .. N)`.
+//  1. Salsa Early Cutoff: if execution salt AND rendered canonical tokens are identical, 0 KV blocks invalidate.
+//  2. Bounded Contiguous Window Repair (`edit_span + 32`): allowed ONLY on subspan-capable non-SSM runtimes when
+//     `PositionShiftDelta == 0` (zero RoPE phase shift), single contiguous edit span, `DownstreamTokens < 250`,
+//     AND trailing `[QUERY]` tokens are either inside the recomputed window or absent (`Semantic Shadowing` guard).
+//     Even when window repair is chosen, exact-prefix hashes from `divBlock` onward are invalidated in `tierMgr`!
+//  3. Fail-Closed Causal Suffix Truncation: prunes `tierMgr` (including sub-block tail slots) and re-prefills `[k_div*B .. N)`.
 func PlanSelectiveUpdate(tierMgr *kvtier.Manager, in PlanInput) RecomputePlan {
 	blockSize := in.BlockSize
 	if blockSize <= 0 {

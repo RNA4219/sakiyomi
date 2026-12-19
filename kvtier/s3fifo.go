@@ -319,9 +319,9 @@ func betterDPCell(a, b dpCell) bool {
 
 // SolveAncestorClosedTreeKnapsack solves the exact ancestor-closed Tree Knapsack problem via post-order
 // dynamic programming (`O(N * C^2)`) across arbitrary tree sizes (`N <= 18` AND `N > 18`!), guaranteeing:
-//   1. Strict causal ancestor closure: a child node can NEVER be retained unless its entire ancestor chain is retained.
-//   2. Y-branch shared-root optimality: shared zero-direct-Joule roots (`P -> {A, B}`) are never starved by greedy ratios.
-//   3. Zero duplicate-copy double counting: an L1 node whose L0 peer is pinned contributes 0 immediate marginal Joules.
+//  1. Strict causal ancestor closure: a child node can NEVER be retained unless its entire ancestor chain is retained.
+//  2. Y-branch shared-root optimality: shared zero-direct-Joule roots (`P -> {A, B}`) are never starved by greedy ratios.
+//  3. Zero duplicate-copy double counting: an L1 node whose L0 peer is pinned contributes 0 immediate marginal Joules.
 func SolveAncestorClosedTreeKnapsack(nodes []TreeNode, capacityUnits int, l0Pinned map[string]bool) TreePlacementResult {
 	if capacityUnits <= 0 || len(nodes) == 0 {
 		ev := make([]string, 0, len(nodes))

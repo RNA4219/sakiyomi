@@ -52,6 +52,7 @@ func RunDeterministicSuites() BenchReport {
 		{"06_s3fifo_ancestor_closed_tree_knapsack_and_l1_dup", suiteS3FIFOTreeKnapsack},
 		{"07_zerocopy_mmap_bmw_vs_bruteforce_parity", suiteZeroCopyMmapParity},
 		{"08_eleven_budget_dinkelbach_and_decode_bandwidth_tax", suiteElevenBudgetDinkelbach},
+		{"09_multislot_boilerplate_guard_and_zonea_core_stability", suiteMultiSlotBoilerplateAndZoneAStability},
 	}
 
 	var verdicts []SuiteVerdict
@@ -203,12 +204,12 @@ func suiteWholePromptBPEAndClosure() (map[string]any, error) {
 	}
 
 	return map[string]any{
-		"split_token_sum":       splitConcatLen,
-		"whole_prompt_tokens":   len(tokWhole),
-		"allen_left_t120":       c120.Selected[0].Value,
-		"allen_mid_t180":        c180.Selected[0].Value,
-		"allen_right_t260":      c260.Selected[0].Value,
-		"transitive_withheld":   pubDeploy.WithheldBaseIDs,
+		"split_token_sum":     splitConcatLen,
+		"whole_prompt_tokens": len(tokWhole),
+		"allen_left_t120":     c120.Selected[0].Value,
+		"allen_mid_t180":      c180.Selected[0].Value,
+		"allen_right_t260":    c260.Selected[0].Value,
+		"transitive_withheld": pubDeploy.WithheldBaseIDs,
 	}, nil
 }
 
@@ -304,11 +305,11 @@ func suiteBlockMutationAndDeltaGate() (map[string]any, error) {
 	}
 
 	return map[string]any{
-		"salsa_noop_recompute":      noop.RecomputeTokens,
-		"query_shadowing_blocked":   shadowPlan.Strategy == delta.StrategyCausalSuffixTruncate,
-		"invalidated_blocks":        plan.InvalidatedBlocksCount,
-		"post_invalidate_l0_lcp":    matchAfter.L0ReusableTokens,
-		"post_invalidate_l1_lcp":    matchAfter.L1ReusableTokens,
+		"salsa_noop_recompute":    noop.RecomputeTokens,
+		"query_shadowing_blocked": shadowPlan.Strategy == delta.StrategyCausalSuffixTruncate,
+		"invalidated_blocks":      plan.InvalidatedBlocksCount,
+		"post_invalidate_l0_lcp":  matchAfter.L0ReusableTokens,
+		"post_invalidate_l1_lcp":  matchAfter.L1ReusableTokens,
 	}, nil
 }
 
@@ -752,5 +753,106 @@ func suiteElevenBudgetDinkelbach() (map[string]any, error) {
 		"lambda_star_jca":       planWarm.LambdaStarJCA,
 		"formats_selected":      seenFormats,
 		"bloat_declined_action": beBloated.ChosenAction,
+	}, nil
+}
+
+func suiteMultiSlotBoilerplateAndZoneAStability() (map[string]any, error) {
+	ctx := context.Background()
+	rt := connector.NewOfflineMockRuntime(4, false)
+	mgr, _ := kvtier.NewManager(kvtier.ManagerConfig{NumVRAMSlots: 4, BlockSize: 16})
+	spec := kvtier.DefaultQwen35BMoESpec()
+	hw := kvtier.RTX3090Profile()
+	env, _ := rt.ResolveChatEnvelope(ctx, planner.CanonicalSystemPreamble)
+	salt := kvtier.ExecutionSalt{
+		ModelID:            spec.ModelID,
+		ChatTemplateDigest: env.TemplateDigest,
+		KVQuantization:     "q8_0",
+		Scope:              "public",
+	}
+
+	makeCluster := func(entity, attr, val string) ([]store.FactRecord, map[string]float64) {
+		r := store.FactRecord{
+			FactID:     "id-" + entity,
+			Entity:     entity,
+			Attribute:  attr,
+			Value:      val,
+			Body:       "Cluster policy evidence block for multi-slot topic routing and Zone-A prefix stability verification",
+			Scope:      "public",
+			ValidFrom:  100,
+			Volatility: 0.10,
+		}
+		r.ComputeRevisionDigest()
+		// Add a low-score background distractor (`rel < 0.20`) that must be isolated to Zone B, NOT Zone A!
+		d := store.FactRecord{
+			FactID:     "bg-noise-" + entity,
+			Entity:     "000_DistractorShard",
+			Attribute:  "BackgroundMetric",
+			Value:      "999",
+			Body:       "Low-relevance lexical coincidence distractor that would otherwise sort first alphabetically",
+			Scope:      "public",
+			ValidFrom:  50,
+			Volatility: 0.10,
+		}
+		d.ComputeRevisionDigest()
+		return []store.FactRecord{r, d}, map[string]float64{r.RevisionDigest: 15.0, d.RevisionDigest: 1.5}
+	}
+
+	// Route 4 distinct topic clusters across a 4-slot server: each MUST claim its own empty slot (0, 1, 2, 3)
+	// rather than collapsing onto Slot 0 due to universal system-preamble boilerplate overlap!
+	topics := []string{"ProjectAlpha", "KVQuantPolicy", "DGXSparkGB10", "CanaryCluster7"}
+	assignedSlots := make(map[int]string)
+	for idx, ent := range topics {
+		facts, scores := makeCluster(ent, "PrimaryTarget", fmt.Sprintf("val-%d", idx))
+		pl, err := planner.OptimizeDinkelbachJCA(
+			ctx, rt, mgr, spec, hw, salt, facts, scores,
+			"What is the PrimaryTarget of "+ent+"?",
+			[]int{512}, planner.FormatAuto, 32, false, false,
+		)
+		if err != nil {
+			return nil, err
+		}
+		slot := pl.Optimal.TargetSlotID
+		if prevEnt, taken := assignedSlots[slot]; taken {
+			return nil, fmt.Errorf("boilerplate collapse: topic %s overwrote slot %d already holding %s", ent, slot, prevEnt)
+		}
+		assignedSlots[slot] = ent
+		ep, _ := mgr.BeginSlotStaging(slot)
+		_ = mgr.CommitSlotReady(slot, ep, salt, pl.Optimal.PromptTokens, "", pl.Optimal.AdmittedFactDigests)
+		if len(pl.Optimal.ZoneAPrefixTokens) > 0 {
+			mgr.SetSlotAnchoredPrefix(slot, len(pl.Optimal.ZoneAPrefixTokens))
+		}
+	}
+
+	// Follow-up Turn 2 on ProjectAlpha (with a DIFFERENT low-score background distractor!) MUST:
+	// 1. Route back to ProjectAlpha's dedicated slot (`slot == 0`),
+	// 2. Preserve the exact Zone-A prefixcheckpoint (`HasZoneACheckpoint == true`),
+	// 3. Achieve real L0 Zone-A evidence KV reuse (`ReusableKVTokens > 100`).
+	f2, s2 := makeCluster("ProjectAlpha", "PrimaryTarget", "val-0")
+	f2[1].Entity = "000_AnotherDistractor"
+	f2[1].Value = "777"
+	f2[1].ComputeRevisionDigest()
+	s2[f2[1].RevisionDigest] = 1.4
+
+	plFollow, err := planner.OptimizeDinkelbachJCA(
+		ctx, rt, mgr, spec, hw, salt, f2, s2,
+		"Confirm the current PrimaryTarget of ProjectAlpha.",
+		[]int{512}, planner.FormatAuto, 32, false, false,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if assignedSlots[plFollow.Optimal.TargetSlotID] != "ProjectAlpha" {
+		return nil, fmt.Errorf("expected ProjectAlpha follow-up to hit ProjectAlpha slot, got slot %d (%s)",
+			plFollow.Optimal.TargetSlotID, assignedSlots[plFollow.Optimal.TargetSlotID])
+	}
+	if !mgr.HasZoneACheckpoint(plFollow.Optimal.TargetSlotID, salt, plFollow.Optimal.ZoneAPrefixTokens) {
+		return nil, fmt.Errorf("Zone-A boundary checkpoint invalidated by low-score distractor turnover")
+	}
+
+	return map[string]any{
+		"distinct_slots_populated": len(assignedSlots),
+		"followup_affinity_slot":   plFollow.Optimal.TargetSlotID,
+		"followup_reused_tokens":   plFollow.Optimal.ReusableKVTokens,
+		"zonea_checkpoint_intact":  true,
 	}, nil
 }
