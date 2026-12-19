@@ -2,8 +2,11 @@ package prefetch
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,6 +29,7 @@ type PrefetchOutcome struct {
 	Action             string  `json:"action"`
 	SlotID             int     `json:"slot_id"`
 	Epoch              uint64  `json:"epoch"`
+	PreWarmedTokens    int     `json:"prewarmed_tokens"`
 	PromotedBlocks     int     `json:"promoted_blocks"`
 	BytesTransferred   int64   `json:"bytes_transferred"`
 	HitProbability     float64 `json:"hit_probability"`
@@ -52,7 +56,7 @@ type Speculator struct {
 // NewSpeculator creates a bounded speculative KV prefetcher.
 func NewSpeculator(tierMgr *kvtier.Manager, rt connector.Runtime, spec kvtier.ModelKVSpec, hw kvtier.HardwareProfile, maxInFlightBytes int64) *Speculator {
 	if maxInFlightBytes <= 0 {
-		maxInFlightBytes = 128 * 1024 * 1024 // 128 MiB cap
+		maxInFlightBytes = 256 * 1024 * 1024 // 256 MiB cap
 	}
 	return &Speculator{
 		tierMgr:          tierMgr,
@@ -108,36 +112,65 @@ func (s *Speculator) ComputeStepHorizons(currentStep string) map[string]int {
 	return dist
 }
 
-// PredictNextStep returns the highest-probability successor step and its empirical transition probability.
+// PredictNextStep returns the highest-probability registered successor step with a non-empty PromptPrefix.
 func (s *Speculator) PredictNextStep(currentStep string) (nextStep string, prob float64, prefix string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	counts := s.transitions[currentStep]
 	var total uint64
-	var best string
-	var bestCnt uint64
+	type cand struct {
+		id  string
+		cnt uint64
+	}
+	var cands []cand
 	for k, c := range counts {
 		total += c
-		if c > bestCnt || (c == bestCnt && (best == "" || k < best)) {
-			bestCnt = c
-			best = k
-		}
+		cands = append(cands, cand{id: k, cnt: c})
 	}
-	if total > 0 && best != "" {
-		nd := s.dagNodes[best]
-		return best, float64(bestCnt) / float64(total), nd.PromptPrefix
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].cnt != cands[j].cnt {
+			return cands[i].cnt > cands[j].cnt
+		}
+		return cands[i].id < cands[j].id
+	})
+	if total > 0 {
+		for _, c := range cands {
+			if nd, ok := s.dagNodes[c.id]; ok && nd.PromptPrefix != "" {
+				return c.id, float64(c.cnt) / float64(total), nd.PromptPrefix
+			}
+		}
 	}
 	if nd, ok := s.dagNodes[currentStep]; ok && len(nd.NextSteps) > 0 {
 		nexts := append([]string(nil), nd.NextSteps...)
 		sort.Strings(nexts)
-		target := s.dagNodes[nexts[0]]
-		return nexts[0], 1.0 / float64(len(nexts)), target.PromptPrefix
+		for _, nid := range nexts {
+			if target, exists := s.dagNodes[nid]; exists && target.PromptPrefix != "" {
+				return nid, 1.0 / float64(len(nexts)), target.PromptPrefix
+			}
+		}
 	}
 	return "", 0, ""
 }
 
+// SpeculateAsync launches SpeculateDuringRetrieval in a background goroutine so CPU retrieval overlaps with KV restore/pre-warm.
+func (s *Speculator) SpeculateAsync(
+	ctx context.Context,
+	stepID string,
+	salt kvtier.ExecutionSalt,
+	wrappedPrefix string,
+	hitProbability float64,
+	deadline time.Duration,
+	snapshotFilename string,
+) <-chan PrefetchOutcome {
+	ch := make(chan PrefetchOutcome, 1)
+	go func() {
+		ch <- s.SpeculateDuringRetrieval(ctx, stepID, salt, wrappedPrefix, hitProbability, deadline, snapshotFilename)
+	}()
+	return ch
+}
+
 // SpeculateDuringRetrieval overlaps CPU retrieval or workflow step transition with gated L2->L1 block promotion
-// and epoch-isolated idle-slot KV restore or `n_predict=0` pre-warming.
+// and atomic epoch-isolated idle-slot KV snapshot restore or `n_predict=0` pre-warming.
 func (s *Speculator) SpeculateDuringRetrieval(
 	ctx context.Context,
 	stepID string,
@@ -149,29 +182,34 @@ func (s *Speculator) SpeculateDuringRetrieval(
 ) PrefetchOutcome {
 	t0 := time.Now()
 	if candidatePrefix == "" || s.tierMgr == nil || s.rt == nil {
-		return PrefetchOutcome{StepID: stepID, HitProbability: hitProbability, SuppressedReason: "empty prefix or unconfigured runtime"}
+		return PrefetchOutcome{StepID: stepID, SlotID: -1, HitProbability: hitProbability, SuppressedReason: "empty prefix or unconfigured runtime"}
+	}
+	if hitProbability <= 0 {
+		return PrefetchOutcome{StepID: stepID, SlotID: -1, HitProbability: hitProbability, SuppressedReason: "non-positive hit probability"}
 	}
 	if deadline <= 0 {
-		deadline = 500 * time.Millisecond
+		deadline = 5 * time.Second
 	}
 	pCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 
 	caps, err := s.rt.ProbeCapabilities(pCtx)
 	if err != nil {
-		return PrefetchOutcome{StepID: stepID, HitProbability: hitProbability, SuppressedReason: "probe failed: " + err.Error()}
+		return PrefetchOutcome{StepID: stepID, SlotID: -1, HitProbability: hitProbability, SuppressedReason: "probe failed: " + err.Error()}
 	}
 	if s.hw.UnifiedMemory && caps.ActiveDecodeSlots > 0 {
 		return PrefetchOutcome{
 			StepID:           stepID,
+			SlotID:           -1,
 			HitProbability:   hitProbability,
+			ElapsedMs:        elapsedMs(t0),
 			SuppressedReason: "suppressed due to active UMA decode memory-bandwidth contention",
 		}
 	}
 
 	toks, err := s.rt.Tokenize(pCtx, candidatePrefix, true)
 	if err != nil || len(toks) == 0 {
-		return PrefetchOutcome{StepID: stepID, HitProbability: hitProbability, SuppressedReason: "tokenize failed"}
+		return PrefetchOutcome{StepID: stepID, SlotID: -1, HitProbability: hitProbability, SuppressedReason: "tokenize failed"}
 	}
 
 	res := s.tierMgr.MatchBestPrefix(salt, toks)
@@ -181,59 +219,77 @@ func (s *Speculator) SpeculateDuringRetrieval(
 			Executed:         false,
 			Action:           "already_l0_resident",
 			SlotID:           res.BestL0SlotID,
+			PreWarmedTokens:  res.L0ReusableTokens,
 			HitProbability:   hitProbability,
 			ElapsedMs:        elapsedMs(t0),
 			SuppressedReason: "full prefix already resident in L0 VRAM slot",
 		}
 	}
 
-	estBytes, fbErr := s.spec.FootprintBytes(len(toks))
-	if fbErr != nil || estBytes <= 0 {
-		reason := "invalid model KV footprint"
-		if fbErr != nil {
-			reason = fbErr.Error()
-		}
-		return PrefetchOutcome{StepID: stepID, HitProbability: hitProbability, SuppressedReason: reason}
+	ptBytes, fixedBytes, fbErr := s.spec.BytesPerToken()
+	if fbErr != nil {
+		return PrefetchOutcome{StepID: stepID, SlotID: -1, HitProbability: hitProbability, SuppressedReason: fbErr.Error()}
+	}
+	// Reserve marginal attention KV bytes + amortized checkpoint footprint.
+	estBytes := int64(math.Round(ptBytes*float64(len(toks)))) + int64(fixedBytes/4)
+	if estBytes <= 0 {
+		estBytes = int64(len(toks) * 64)
 	}
 	if !s.tryReserveInFlight(estBytes) {
 		return PrefetchOutcome{
 			StepID:           stepID,
+			SlotID:           -1,
 			HitProbability:   hitProbability,
+			ElapsedMs:        elapsedMs(t0),
 			SuppressedReason: "in-flight speculative byte cap reached",
 		}
 	}
 	defer s.releaseInFlight(estBytes)
 
-	// Evaluate dual Time + Joule break-even gate `p > (M + G) / (S + M)`.
-	l1Cand := res.L1ReusableTokens
-	if l1Cand == 0 && snapshotFilename != "" {
-		l1Cand = len(toks)
+	// Determine true physical availability without fabricating L1 hits when L1 is empty:
+	// - If an explicit `--slot-save-path` snapshotFilename or matching L2 snapshot exists, evaluate L2 physical restore.
+	// - Otherwise, evaluate `ActionPreWarmSlot` on the token prefix length (`specReuse = len(toks)`).
+	effSnapshot := snapshotFilename
+	if effSnapshot == "" && res.L1SnapshotFile != "" {
+		effSnapshot = res.L1SnapshotFile
 	}
-	if l1Cand == 0 && len(toks) > s.hw.RidgeTokens {
-		l1Cand = len(toks)
+	if effSnapshot == "" && res.L2SnapshotFile != "" {
+		effSnapshot = res.L2SnapshotFile
 	}
+	physRestore := caps.SlotSaveSupported && effSnapshot != ""
+
+	l1Eval := res.L1ReusableTokens
+	l2Eval := res.L2ReusableTokens
+	if physRestore && l2Eval == 0 && l1Eval == 0 {
+		l2Eval = len(toks)
+	} else if !physRestore && l1Eval == 0 && l2Eval == 0 {
+		// Pre-warm candidate tokens evaluated strictly through SpeculationAllowed energy-conserving gate.
+		l1Eval = len(toks)
+	}
+
 	be, err := kvtier.EvaluateBreakEven(s.spec, s.hw, kvtier.BreakEvenInput{
 		TotalTokens:             len(toks),
 		CompactFreshTokens:      len(toks),
 		L0ReusableTokens:        res.L0ReusableTokens,
-		L1ReusableTokens:        l1Cand,
-		L2ReusableTokens:        res.L2ReusableTokens,
+		L1ReusableTokens:        l1Eval,
+		L2ReusableTokens:        l2Eval,
 		ExpectedDecodeSteps:     32,
-		SearchWindowMs:          2.5,
+		SearchWindowMs:          5.0,
 		SpeculativeHitProb:      hitProbability,
 		UMAActiveDecodeConflict: s.hw.UnifiedMemory && caps.ActiveDecodeSlots > 0,
-		PhysicalRestoreEnabled:  caps.SlotSaveSupported && snapshotFilename != "",
+		PhysicalRestoreEnabled:  physRestore,
 		IdleStagingSlotFree:     res.IdleSlotID >= 0,
 	})
 	if err != nil {
-		return PrefetchOutcome{StepID: stepID, HitProbability: hitProbability, SuppressedReason: err.Error()}
+		return PrefetchOutcome{StepID: stepID, SlotID: -1, HitProbability: hitProbability, SuppressedReason: err.Error()}
 	}
-	if !be.SpeculationAllowed && be.ChosenAction != kvtier.ActionRestoreL1 && be.ChosenAction != kvtier.ActionRestoreL2 {
+	if !be.SpeculationAllowed {
 		return PrefetchOutcome{
 			StepID:           stepID,
+			SlotID:           -1,
 			HitProbability:   hitProbability,
 			ElapsedMs:        elapsedMs(t0),
-			SuppressedReason: "rejected by dual time/Joule speculation threshold p <= (M+G)/(S+M)",
+			SuppressedReason: fmt.Sprintf("rejected by dual time/Joule speculation gate (p=%.3f <= p_min_j=%.3f / p_min_t=%.3f)", hitProbability, be.SpeculationMinProbJoules, be.SpeculationMinProbTime),
 		}
 	}
 
@@ -254,40 +310,46 @@ func (s *Speculator) SpeculateDuringRetrieval(
 		}
 	}
 
-	if res.IdleSlotID < 0 {
-		blockBytes, _ := s.spec.FootprintBytes(promoted * res.BlockSize)
+	// Stage 2: Atomically claim an idle staging slot (zero TOCTOU race across concurrent workers!).
+	slotID, epoch, cErr := s.tierMgr.ClaimIdleStagingSlot(res.BestL0SlotID)
+	if cErr != nil {
+		xferB := int64(math.Round(ptBytes * float64(promoted*res.BlockSize)))
 		return PrefetchOutcome{
 			StepID:           stepID,
 			Executed:         promoted > 0,
 			Action:           "l2_to_l1_only_no_idle_vram_slot",
 			SlotID:           -1,
 			PromotedBlocks:   promoted,
-			BytesTransferred: blockBytes,
+			BytesTransferred: xferB,
 			HitProbability:   hitProbability,
 			ElapsedMs:        elapsedMs(t0),
 		}
 	}
 
-	// Stage 2: Acquire monotonic epoch lease on idle staging slot to prevent TOCTOU races.
-	slotID := res.IdleSlotID
-	epoch, err := s.tierMgr.BeginSlotStaging(slotID)
-	if err != nil {
-		return PrefetchOutcome{StepID: stepID, HitProbability: hitProbability, SuppressedReason: err.Error()}
-	}
-
 	actionName := "prewarm_idle_slot"
-	if caps.SlotSaveSupported && snapshotFilename != "" {
+	var actualXferBytes int64
+	if physRestore {
 		actionName = "restore_slot_snapshot"
-		if rErr := s.rt.RestoreSlotKV(pCtx, slotID, snapshotFilename); rErr != nil {
-			// If server returned HTTP 501 (not_supported_error), slot state was untouched: fall back cleanly to n_predict=0 pre-warm.
+		if rErr := s.rt.RestoreSlotKV(pCtx, slotID, effSnapshot); rErr != nil {
 			if isNotSupported501(rErr) {
+				// HTTP 501 means server did not touch the slot at all: fall back to n_predict=0 pre-warm cleanly!
 				actionName = "prewarm_idle_slot"
-				if _, wErr := s.rt.PreWarmSlot(pCtx, slotID, candidatePrefix); wErr != nil {
+				if _, wErr := s.rt.PreWarmSlot(pCtx, slotID, candidatePrefix, toks); wErr != nil {
+					if errors.Is(wErr, context.DeadlineExceeded) || errors.Is(wErr, context.Canceled) {
+						s.tierMgr.AbortSlotStaging(slotID, epoch)
+						return PrefetchOutcome{
+							StepID:           stepID,
+							SlotID:           slotID,
+							Epoch:            epoch,
+							HitProbability:   hitProbability,
+							ElapsedMs:        elapsedMs(t0),
+							SuppressedReason: "pre-warm deadline exceeded; staging aborted cleanly",
+						}
+					}
 					_ = s.tierMgr.QuarantineSlot(slotID, wErr.Error())
 					s.recordDiscarded(estBytes)
 					return PrefetchOutcome{
 						StepID:             stepID,
-						Executed:           false,
 						Action:             actionName,
 						SlotID:             slotID,
 						Epoch:              epoch,
@@ -297,12 +359,25 @@ func (s *Speculator) SpeculateDuringRetrieval(
 						QuarantinedOnError: true,
 					}
 				}
+			} else if errors.Is(rErr, context.DeadlineExceeded) || errors.Is(rErr, context.Canceled) {
+				// Partial restore interrupted by deadline -> quarantine slot until erased!
+				_ = s.tierMgr.QuarantineSlot(slotID, "restore interrupted by deadline: "+rErr.Error())
+				s.recordDiscarded(estBytes)
+				return PrefetchOutcome{
+					StepID:             stepID,
+					Action:             actionName,
+					SlotID:             slotID,
+					Epoch:              epoch,
+					HitProbability:     hitProbability,
+					ElapsedMs:          elapsedMs(t0),
+					SuppressedReason:   "restore timed out mid-flight, slot quarantined",
+					QuarantinedOnError: true,
+				}
 			} else {
 				_ = s.tierMgr.QuarantineSlot(slotID, rErr.Error())
 				s.recordDiscarded(estBytes)
 				return PrefetchOutcome{
 					StepID:             stepID,
-					Executed:           false,
 					Action:             actionName,
 					SlotID:             slotID,
 					Epoch:              epoch,
@@ -312,14 +387,27 @@ func (s *Speculator) SpeculateDuringRetrieval(
 					QuarantinedOnError: true,
 				}
 			}
+		} else {
+			actualXferBytes = estBytes
 		}
 	} else {
-		if _, wErr := s.rt.PreWarmSlot(pCtx, slotID, candidatePrefix); wErr != nil {
+		if _, wErr := s.rt.PreWarmSlot(pCtx, slotID, candidatePrefix, toks); wErr != nil {
+			if errors.Is(wErr, context.DeadlineExceeded) || errors.Is(wErr, context.Canceled) {
+				s.tierMgr.AbortSlotStaging(slotID, epoch)
+				return PrefetchOutcome{
+					StepID:           stepID,
+					Action:           actionName,
+					SlotID:           slotID,
+					Epoch:            epoch,
+					HitProbability:   hitProbability,
+					ElapsedMs:        elapsedMs(t0),
+					SuppressedReason: "pre-warm deadline exceeded; staging aborted without permanent quarantine",
+				}
+			}
 			_ = s.tierMgr.QuarantineSlot(slotID, wErr.Error())
 			s.recordDiscarded(estBytes)
 			return PrefetchOutcome{
 				StepID:             stepID,
-				Executed:           false,
 				Action:             actionName,
 				SlotID:             slotID,
 				Epoch:              epoch,
@@ -331,12 +419,14 @@ func (s *Speculator) SpeculateDuringRetrieval(
 		}
 	}
 
-	// Commit READY strictly against matching epoch; if another controller superseded or quarantined the slot, fail closed!
-	if cErr := s.tierMgr.CommitSlotReady(slotID, epoch, salt, toks, snapshotFilename); cErr != nil {
+	commitSnap := ""
+	if actionName == "restore_slot_snapshot" {
+		commitSnap = effSnapshot
+	}
+	if cErr := s.tierMgr.CommitSlotReady(slotID, epoch, salt, toks, commitSnap); cErr != nil {
 		s.recordDiscarded(estBytes)
 		return PrefetchOutcome{
 			StepID:           stepID,
-			Executed:         false,
 			Action:           actionName,
 			SlotID:           slotID,
 			Epoch:            epoch,
@@ -346,14 +436,30 @@ func (s *Speculator) SpeculateDuringRetrieval(
 		}
 	}
 
+	// Register verified block manifests in L1 DRAM so subsequent prefix-tree planning sees warm blocks immediately.
+	blocks := kvtier.ComputeChainedBlockHashes(salt, toks, res.BlockSize)
+	prevH := ""
+	perBlockJ := 0.25
+	for i, bh := range blocks {
+		st := i * res.BlockSize
+		en := st + res.BlockSize
+		if en > len(toks) {
+			break
+		}
+		manifest := []byte(fmt.Sprintf(`{"parent":%q,"snapshot":%q}`, prevH, commitSnap))
+		_, _ = s.tierMgr.PutL1Block(salt, bh, prevH, toks[st:en], manifest, perBlockJ, commitSnap)
+		prevH = bh
+	}
+
 	return PrefetchOutcome{
 		StepID:           stepID,
 		Executed:         true,
 		Action:           actionName,
 		SlotID:           slotID,
 		Epoch:            epoch,
+		PreWarmedTokens:  len(toks),
 		PromotedBlocks:   promoted,
-		BytesTransferred: estBytes,
+		BytesTransferred: actualXferBytes, // 0 for pure GPU compute pre-warm, >0 for physical DMA/NVMe restore!
 		HitProbability:   math.Round(hitProbability*10000.0) / 10000.0,
 		ElapsedMs:        elapsedMs(t0),
 	}
@@ -393,14 +499,5 @@ func isNotSupported501(err error) bool {
 		return false
 	}
 	msg := err.Error()
-	return containsSub(msg, "status 501") || containsSub(msg, "not_supported_error")
-}
-
-func containsSub(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(msg, "status 501") || strings.Contains(msg, "not_supported_error")
 }

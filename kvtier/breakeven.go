@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 )
 
 // Architecture identifies the attention / state layout of the target LLM.
@@ -56,7 +57,25 @@ type ModelKVSpec struct {
 	AllowSubInt8Precision bool         `json:"allow_sub_int8_precision"`
 }
 
-// Validate enforces grounded RAG KV precision (>= 1 byte/elem = INT8/FP8 by default) and sane dimensions.
+// BytesPerElemForQuant maps llama.cpp / vLLM KV cache quantization types to physical bytes/element.
+func BytesPerElemForQuant(kvQuant string) float64 {
+	switch strings.ToLower(strings.TrimSpace(kvQuant)) {
+	case "f32", "fp32":
+		return 4.0
+	case "f16", "fp16", "bf16":
+		return 2.0
+	case "q8_0", "fp8", "fp8_e4m3", "int8", "":
+		return 1.0625 // 34 bytes / 32 elements in ggml q8_0
+	case "q5_0", "q5_1":
+		return 0.6875
+	case "q4_0", "q4_1", "iq4_nl", "int4":
+		return 0.5625
+	default:
+		return 1.0625
+	}
+}
+
+// Validate enforces grounded RAG KV precision (>= 1 byte/elem = INT8/FP8 by default, CONTRA-029) and sane dimensions.
 func (s ModelKVSpec) Validate() error {
 	if s.NumLayers <= 0 {
 		return errors.New("kvtier: num_layers must be > 0")
@@ -125,27 +144,46 @@ func (s ModelKVSpec) FootprintBytes(seqLen int) (int64, error) {
 	return int64(math.Round(pt*float64(seqLen))) + int64(fixed), nil
 }
 
-// DefaultQwen35BMoESpec returns a default INT8 (q8_0) KV specification for a 35B-A3B GQA/MoE reader.
+// DefaultQwen35BMoESpec returns a calibrated INT8 (q8_0) KV specification for Qwen3.5/Qwen4-35B-A3B
+// (3:1 hybrid Gated-DeltaNet recurrent + GQA attention architecture, enforcing ArchHybridSSM splicing guards).
 func DefaultQwen35BMoESpec() ModelKVSpec {
 	return ModelKVSpec{
-		ModelID:         "qwen-35b-a3b-q8kv",
-		Arch:            ArchMoEGQA,
-		NumLayers:       40,
-		NumKVHeads:      4,
+		ModelID:            "qwen-35b-a3b-hybrid-q8kv",
+		Arch:               ArchHybridSSM,
+		NumLayers:          40,
+		NumAttentionLayers: 10,
+		NumSSMLayers:       30,
+		SSMCheckpointBytes: 2 * 1024 * 1024, // ~2 MiB/layer recurrent state checkpoint (~60 MiB fixed slot state)
+		NumKVHeads:         4,
+		HeadDimK:           128,
+		HeadDimV:           128,
+		BytesPerElemK:      1.0625,
+		BytesPerElemV:      1.0625,
+		BlockSizeTokens:    16,
+	}
+}
+
+// DefaultTransformerGQASpec returns a pure 32-layer GQA 8B INT8 (q8_0) KV specification (~68 KiB/token, 0 fixed SSM bytes).
+func DefaultTransformerGQASpec() ModelKVSpec {
+	return ModelKVSpec{
+		ModelID:         "transformer-8b-gqa-q8kv",
+		Arch:            ArchGQA,
+		NumLayers:       32,
+		NumKVHeads:      8,
 		HeadDimK:        128,
 		HeadDimV:        128,
-		BytesPerElemK:   1.0625, // q8_0 block (34 bytes / 32 elements)
+		BytesPerElemK:   1.0625,
 		BytesPerElemV:   1.0625,
 		BlockSizeTokens: 16,
 	}
 }
 
-// DefaultDeepSeekMLASpec returns a default INT8/FP8 MLA specification for a 262k unified-memory reader.
+// DefaultDeepSeekMLASpec returns a calibrated INT8/FP8 MLA specification for a 262k unified-memory reader.
 func DefaultDeepSeekMLASpec() ModelKVSpec {
 	return ModelKVSpec{
 		ModelID:         "deepseek-mla-q8kv",
 		Arch:            ArchMLA,
-		NumLayers:       61,
+		NumLayers:       40,
 		KVLoRARank:      512,
 		QKRoPEHeadDim:   64,
 		BytesPerElemK:   1.0625,
@@ -164,7 +202,9 @@ type HardwareProfile struct {
 	DRAMSetupMs            float64 `json:"dram_setup_ms"`
 	NVMeSetupMs            float64 `json:"nvme_setup_ms"`
 	SlotSwitchMs           float64 `json:"slot_switch_ms"`
+	PrefillLaunchMs        float64 `json:"prefill_launch_ms"`
 	PrefillTokensPerSec    float64 `json:"prefill_tokens_per_sec"`
+	DecodeBaseMsPerToken   float64 `json:"decode_base_ms_per_token"`
 	RidgeTokens            int     `json:"ridge_tokens"`
 	PrefillPowerWatts      float64 `json:"prefill_power_watts"`
 	DecodePowerWatts       float64 `json:"decode_power_watts"`
@@ -184,7 +224,9 @@ func RTX3090Profile() HardwareProfile {
 		DRAMSetupMs:            1.2,
 		NVMeSetupMs:            3.5,
 		SlotSwitchMs:           0.2,
-		PrefillTokensPerSec:    3400.0,
+		PrefillLaunchMs:        2.5,
+		PrefillTokensPerSec:    2400.0,
+		DecodeBaseMsPerToken:   10.5,
 		RidgeTokens:            96,
 		PrefillPowerWatts:      315.0,
 		DecodePowerWatts:       235.0,
@@ -205,7 +247,9 @@ func DGXSparkUMAProfile() HardwareProfile {
 		DRAMSetupMs:            0.8,
 		NVMeSetupMs:            3.0,
 		SlotSwitchMs:           0.2,
+		PrefillLaunchMs:        4.0,
 		PrefillTokensPerSec:    420.0,
+		DecodeBaseMsPerToken:   28.0,
 		RidgeTokens:            64,
 		PrefillPowerWatts:      72.0,
 		DecodePowerWatts:       58.0,
@@ -245,7 +289,7 @@ type BreakEvenDecision struct {
 	ChosenJoules             float64    `json:"chosen_joules"`
 	DecodeExtraTaxMs         float64    `json:"decode_extra_tax_ms"`
 	DecodeExtraTaxJoules     float64    `json:"decode_extra_tax_joules"`
-	BreakEvenBandwidthGbps   float64    `json:"breakeven_bandwidth_gbps"`
+	BreakEvenBandwidthGbps   float64    `json:"breakeven_bandwidth_gbps"` // -1 when restore cannot beat direct prefill
 	SpeculationAllowed       bool       `json:"speculation_allowed"`
 	SpeculationMinProbTime   float64    `json:"speculation_min_prob_time"`
 	SpeculationMinProbJoules float64    `json:"speculation_min_prob_joules"`
@@ -279,21 +323,28 @@ func EvaluateBreakEven(spec ModelKVSpec, hw HardwareProfile, in BreakEvenInput) 
 	if hbmBW <= 0 {
 		hbmBW = 273e9
 	}
-
-	// Roofline floor: below hardware ridge point, weight-read wall dominates single-request prefill.
-	prefillMsFor := func(tok int) float64 {
-		if tok <= 0 {
-			return 0.0
-		}
-		effTok := tok
-		if hw.RidgeTokens > 0 && effTok < hw.RidgeTokens {
-			effTok = hw.RidgeTokens
-		}
-		return (float64(effTok) / prefillRate) * 1000.0
+	launchMs := hw.PrefillLaunchMs
+	if launchMs <= 0 {
+		launchMs = 2.0
 	}
 
-	directMs := prefillMsFor(freshTok)
-	directJ := (directMs / 1000.0) * hw.PrefillPowerWatts
+	// Affine Roofline latency & arithmetic-intensity-interpolated power:
+	// avoids flat-clamping 1 delta token to 96 tokens, so high-LCP L0 hits are never falsely rejected.
+	prefillCost := func(tok int) (ms float64, joules float64) {
+		if tok <= 0 {
+			return 0.0, 0.0
+		}
+		ms = launchMs + (float64(tok)/prefillRate)*1000.0
+		intensity := 1.0
+		if hw.RidgeTokens > 0 && tok < hw.RidgeTokens {
+			intensity = 0.25 + 0.75*(float64(tok)/float64(hw.RidgeTokens))
+		}
+		effWatts := hw.IdlePowerWatts + (hw.PrefillPowerWatts-hw.IdlePowerWatts)*intensity
+		joules = (ms / 1000.0) * effWatts
+		return ms, joules
+	}
+
+	directMs, directJ := prefillCost(freshTok)
 
 	// Extra decode HBM/LPDDR5X bandwidth tax if retaining a longer cached prefix than a compact fresh prompt.
 	extraBytesPerStep := float64(extraCachedTok) * ptBytes
@@ -303,46 +354,55 @@ func EvaluateBreakEven(spec ModelKVSpec, hw HardwareProfile, in BreakEvenInput) 
 	}
 	decodeTaxJ := (decodeTaxMs / 1000.0) * hw.DecodePowerWatts
 
+	bestRawJ := directJ
+	bestRawE2EMs := directMs
 	best := BreakEvenDecision{
-		ChosenAction:        ActionDirectPrefill,
-		ChosenTier:          TierMiss,
-		TotalTokens:         freshTok,
-		ReusableTokens:      0,
-		NewPrefillTokens:    freshTok,
-		DirectPrefillMs:     round3(directMs),
-		DirectPrefillJoules: round4(directJ),
-		ChosenTTFTMs:        round3(directMs),
-		ChosenJoules:        round4(directJ),
-		Reason:              "direct compact prefill minimizes total Joules and latency",
+		ChosenAction:             ActionDirectPrefill,
+		ChosenTier:               TierMiss,
+		TotalTokens:              freshTok,
+		ReusableTokens:           0,
+		NewPrefillTokens:         freshTok,
+		DirectPrefillMs:          round3(directMs),
+		DirectPrefillJoules:      round4(directJ),
+		ChosenTTFTMs:             round3(directMs),
+		ChosenJoules:             round4(directJ),
+		BreakEvenBandwidthGbps:   -1,
+		SpeculationMinProbTime:   1.0,
+		SpeculationMinProbJoules: 1.0,
+		Reason:                   "direct compact prefill minimizes total Joules and latency",
 	}
 
 	// Candidate 1: L0 VRAM active slot hit.
 	if in.L0ReusableTokens > 0 && in.L0ReusableTokens <= totalTok {
 		remTok := totalTok - in.L0ReusableTokens
-		l0SuffMs := prefillMsFor(remTok)
+		l0SuffMs, l0SuffJ := prefillCost(remTok)
 		l0TTFT := in.SlotQueueWaitMs + hw.SlotSwitchMs + l0SuffMs
-		l0E2EDeltaMs := l0TTFT + decodeTaxMs
-		l0J := (l0SuffMs/1000.0)*hw.PrefillPowerWatts + (in.SlotQueueWaitMs/1000.0)*hw.IdlePowerWatts + decodeTaxJ
-		// Below hardware ridge with zero net time/Joule win, decline reuse overhead if queue wait or bloat hurts.
-		if l0J < best.ChosenJoules && l0E2EDeltaMs < directMs*1.05+1.0 {
+		l0E2EMs := l0TTFT + decodeTaxMs
+		l0J := l0SuffJ + ((in.SlotQueueWaitMs+hw.SlotSwitchMs)/1000.0)*hw.IdlePowerWatts + decodeTaxJ
+		if l0J < bestRawJ && l0E2EMs <= bestRawE2EMs*1.05+1.0 {
+			bestRawJ = l0J
+			bestRawE2EMs = l0E2EMs
 			best = BreakEvenDecision{
-				ChosenAction:         ActionReuseL0,
-				ChosenTier:           TierL0VRAM,
-				TotalTokens:          totalTok,
-				ReusableTokens:       in.L0ReusableTokens,
-				NewPrefillTokens:     remTok,
-				DirectPrefillMs:      round3(directMs),
-				DirectPrefillJoules:  round4(directJ),
-				ChosenTTFTMs:         round3(l0TTFT),
-				ChosenJoules:         round4(l0J),
-				DecodeExtraTaxMs:     round3(decodeTaxMs),
-				DecodeExtraTaxJoules: round4(decodeTaxJ),
-				Reason:               "L0 VRAM slot causal prefix hit beats direct prefill after accounting for queue and decode bandwidth tax",
+				ChosenAction:             ActionReuseL0,
+				ChosenTier:               TierL0VRAM,
+				TotalTokens:              totalTok,
+				ReusableTokens:           in.L0ReusableTokens,
+				NewPrefillTokens:         remTok,
+				DirectPrefillMs:          round3(directMs),
+				DirectPrefillJoules:      round4(directJ),
+				ChosenTTFTMs:             round3(l0TTFT),
+				ChosenJoules:             round4(l0J),
+				DecodeExtraTaxMs:         round3(decodeTaxMs),
+				DecodeExtraTaxJoules:     round4(decodeTaxJ),
+				BreakEvenBandwidthGbps:   -1,
+				SpeculationMinProbTime:   1.0,
+				SpeculationMinProbJoules: 1.0,
+				Reason:                   "L0 VRAM slot causal prefix hit beats direct prefill after accounting for queue and decode bandwidth tax",
 			}
 		}
 	}
 
-	// Helper to evaluate physical KV restore from L1 DRAM or L2 NVMe when supported by runtime.
+	// Candidate 2 & 3: Physical KV restore from L1 DRAM or L2 NVMe (strictly compared against current bestRawJ & bestRawE2EMs!).
 	evalRestore := func(tier Tier, action ActionType, reuseTok int, bw float64, setupMs float64, xferWatts float64) {
 		if !in.PhysicalRestoreEnabled || reuseTok <= 0 || reuseTok > totalTok || bw <= 0 {
 			return
@@ -352,36 +412,41 @@ func EvaluateBreakEven(spec ModelKVSpec, hw HardwareProfile, in BreakEvenInput) 
 		}
 		kvBytes := int64(math.Round(float64(reuseTok)*ptBytes)) + int64(fixedBytes)
 		xferMs := (float64(kvBytes) / bw) * 1000.0
-		// Overlapped two-branch makespan: max(search, xfer) + setup - search = exposed stall.
-		makespan := math.Max(in.SearchWindowMs, xferMs) + setupMs
-		exposedStallMs := math.Max(0.0, makespan-in.SearchWindowMs)
+		// Overlapped retrieval makespan: transfer overlaps with `in.SearchWindowMs`.
+		exposedStallMs := math.Max(0.0, xferMs-math.Max(0.0, in.SearchWindowMs)) + setupMs
 		remTok := totalTok - reuseTok
-		suffMs := prefillMsFor(remTok)
+		suffMs, suffJ := prefillCost(remTok)
 		ttft := exposedStallMs + suffMs
-		j := ((xferMs + setupMs) / 1000.0 * xferWatts) + (suffMs / 1000.0 * hw.PrefillPowerWatts) + decodeTaxJ
+		e2eMs := ttft + decodeTaxMs
+		j := ((xferMs + setupMs) / 1000.0 * xferWatts) + suffJ + decodeTaxJ
 
-		savedPrefillMs := directMs - suffMs - decodeTaxMs - setupMs
-		beGbps := math.Inf(1)
-		if savedPrefillMs > 0 {
-			beGbps = (float64(kvBytes) * 8.0) / (savedPrefillMs / 1000.0) / 1e9
+		// Available transfer time window to beat directMs when overlapped with SearchWindowMs:
+		availXferWindowMs := directMs - suffMs - decodeTaxMs - setupMs + math.Max(0.0, in.SearchWindowMs)
+		beGbps := -1.0
+		if availXferWindowMs > 0 {
+			beGbps = round4((float64(kvBytes) * 8.0) / (availXferWindowMs / 1000.0) / 1e9)
 		}
 
-		if j < best.ChosenJoules && (ttft+decodeTaxMs) < directMs {
+		if j < bestRawJ && e2eMs < bestRawE2EMs {
+			bestRawJ = j
+			bestRawE2EMs = e2eMs
 			best = BreakEvenDecision{
-				ChosenAction:           action,
-				ChosenTier:             tier,
-				TotalTokens:            totalTok,
-				ReusableTokens:         reuseTok,
-				NewPrefillTokens:       remTok,
-				KVRestoreBytes:         kvBytes,
-				DirectPrefillMs:        round3(directMs),
-				DirectPrefillJoules:    round4(directJ),
-				ChosenTTFTMs:           round3(ttft),
-				ChosenJoules:           round4(j),
-				DecodeExtraTaxMs:       round3(decodeTaxMs),
-				DecodeExtraTaxJoules:   round4(decodeTaxJ),
-				BreakEvenBandwidthGbps: round4(beGbps),
-				Reason:                 fmt.Sprintf("%s physical KV restore beats direct prefill on both Joules and completion latency", tier),
+				ChosenAction:             action,
+				ChosenTier:               tier,
+				TotalTokens:              totalTok,
+				ReusableTokens:           reuseTok,
+				NewPrefillTokens:         remTok,
+				KVRestoreBytes:           kvBytes,
+				DirectPrefillMs:          round3(directMs),
+				DirectPrefillJoules:      round4(directJ),
+				ChosenTTFTMs:             round3(ttft),
+				ChosenJoules:             round4(j),
+				DecodeExtraTaxMs:         round3(decodeTaxMs),
+				DecodeExtraTaxJoules:     round4(decodeTaxJ),
+				BreakEvenBandwidthGbps:   beGbps,
+				SpeculationMinProbTime:   1.0,
+				SpeculationMinProbJoules: 1.0,
+				Reason:                   fmt.Sprintf("%s physical KV restore beats current best tier on both Joules and E2E latency", tier),
 			}
 		}
 	}
@@ -389,58 +454,91 @@ func EvaluateBreakEven(spec ModelKVSpec, hw HardwareProfile, in BreakEvenInput) 
 	evalRestore(TierL1DRAM, ActionRestoreL1, in.L1ReusableTokens, hw.DRAMRestoreBytesPerS, hw.DRAMSetupMs, hw.DRAMTransferPowerWatts)
 	evalRestore(TierL2NVMe, ActionRestoreL2, in.L2ReusableTokens, hw.NVMeRestoreBytesPerS, hw.NVMeSetupMs, hw.NVMeTransferPowerWatts)
 
-	// Evaluate speculative idle-slot pre-warm (`n_predict=0`) / async prefetch gate: p > (M + G) / (S + M).
+	// Candidate 4: Speculative async KV prefetch / idle-slot pre-warm gate with strict Joule conservation:
+	// Upfront speculative transfer/prewarm cost `specCostJ` is ALWAYS paid (both on hit and miss!).
+	// On hit (prob p): foreground saves `savedJ = directJ - (suffJ + decodeTaxJ)`.
+	// Net expected gain > 0  <=>  p * savedJ > specCostJ  <=>  p > specCostJ / savedJ.
 	specReuse := in.L1ReusableTokens
 	if in.L2ReusableTokens > specReuse {
 		specReuse = in.L2ReusableTokens
 	}
+	if specReuse > totalTok {
+		specReuse = totalTok
+	}
 	if specReuse > 0 && in.SpeculativeHitProb > 0 {
-		savedMs := prefillMsFor(specReuse) - decodeTaxMs
-		savedJ := (prefillMsFor(specReuse)/1000.0)*hw.PrefillPowerWatts - decodeTaxJ
-		missMs := hw.DRAMSetupMs + 2.5
-		missJ := 0.15 * savedJ
-		if missJ < 0.2 {
-			missJ = 0.2
+		remTok := totalTok - specReuse
+		suffMs, suffJ := prefillCost(remTok)
+		savedForegroundMs := directMs - (suffMs + hw.SlotSwitchMs + decodeTaxMs)
+		savedForegroundJ := directJ - (suffJ + decodeTaxJ)
+
+		var specCostMs, specCostJ float64
+		if in.PhysicalRestoreEnabled {
+			kvBytes := int64(math.Round(float64(specReuse)*ptBytes)) + int64(fixedBytes)
+			bw := hw.DRAMRestoreBytesPerS
+			watts := hw.DRAMTransferPowerWatts
+			setup := hw.DRAMSetupMs
+			if in.L1ReusableTokens < specReuse && hw.NVMeRestoreBytesPerS > 0 {
+				bw = hw.NVMeRestoreBytesPerS
+				watts = hw.NVMeTransferPowerWatts
+				setup = hw.NVMeSetupMs
+			}
+			if bw <= 0 {
+				bw = 4e9
+			}
+			xferMs := (float64(kvBytes) / bw) * 1000.0
+			specCostMs = math.Max(0.25, xferMs+setup-math.Max(0.0, in.SearchWindowMs))
+			specCostJ = ((xferMs + setup) / 1000.0) * watts
+		} else {
+			// Background n_predict=0 slot pre-warm during user/retrieval think-time:
+			// time overlap hides latency up to SearchWindowMs, while background GPU compute Joules are conserved!
+			pwMs, pwJ := prefillCost(specReuse)
+			specCostMs = math.Max(0.25, pwMs-math.Max(0.0, in.SearchWindowMs))
+			// Incremental pre-warm energy above already-burning background ambient state:
+			ambientJ := (pwMs / 1000.0) * hw.IdlePowerWatts
+			specCostJ = math.Max(0.05, pwJ-ambientJ)
 		}
-		sharedMs := 0.25
-		sharedJ := 0.05
-		pMinT := math.Inf(1)
-		if savedMs > 0 {
-			pMinT = (missMs + sharedMs) / (savedMs + missMs)
+
+		pMinT := 1.0
+		if savedForegroundMs > 0 {
+			// Exposed latency expectation: p*(suffMs + switch) + (1-p)*directMs + contentionPenalty < directMs
+			contentionMs := 0.5
+			pMinT = math.Min(1.0, (contentionMs)/(savedForegroundMs+contentionMs))
+			_ = specCostMs
 		}
-		pMinJ := math.Inf(1)
-		if savedJ > 0 {
-			pMinJ = (missJ + sharedJ) / (savedJ + missJ)
+		pMinJ := 1.0
+		if savedForegroundJ > 0 {
+			pMinJ = specCostJ / savedForegroundJ
 		}
-		best.SpeculationMinProbTime = round4(pMinT)
-		best.SpeculationMinProbJoules = round4(pMinJ)
+		best.SpeculationMinProbTime = round4(math.Min(1.0, pMinT))
+		best.SpeculationMinProbJoules = round4(math.Min(1.0, pMinJ))
+
 		allowed := !(hw.UnifiedMemory && in.UMAActiveDecodeConflict) &&
 			in.IdleStagingSlotFree &&
-			savedMs > 0 &&
-			savedJ > 0 &&
+			savedForegroundMs > 0 &&
+			savedForegroundJ > 0 &&
+			pMinJ < 1.0 &&
 			in.SpeculativeHitProb > pMinT &&
 			in.SpeculativeHitProb > pMinJ
-		if allowed && best.ChosenAction == ActionDirectPrefill && !in.PhysicalRestoreEnabled {
-			remTok := totalTok - specReuse
-			if remTok < 0 {
-				remTok = 0
-			}
-			suffMs := prefillMsFor(remTok)
+
+		if allowed {
 			best.SpeculationAllowed = true
-			best.ChosenAction = ActionPreWarmSlot
-			best.ChosenTier = TierL1DRAM
-			best.TotalTokens = totalTok
-			best.ReusableTokens = specReuse
-			best.NewPrefillTokens = remTok
-			best.ChosenTTFTMs = round3(suffMs + hw.SlotSwitchMs)
-			// Pre-warm cost is still accounted in full trace Joules weighted by hit probability.
-			expJ := in.SpeculativeHitProb*((suffMs/1000.0)*hw.PrefillPowerWatts+decodeTaxJ) + (1.0-in.SpeculativeHitProb)*(directJ+missJ)
-			if expJ < directJ {
-				best.ChosenJoules = round4(expJ)
+			if best.ChosenAction == ActionDirectPrefill && !in.PhysicalRestoreEnabled {
+				// Full expected Joules conserving upfront pre-warm energy on BOTH hit and miss:
+				expJ := specCostJ + in.SpeculativeHitProb*(suffJ+decodeTaxJ) + (1.0-in.SpeculativeHitProb)*directJ
+				if expJ < bestRawJ {
+					bestRawJ = expJ
+					best.ChosenAction = ActionPreWarmSlot
+					best.ChosenTier = TierL1DRAM
+					best.TotalTokens = totalTok
+					best.ReusableTokens = specReuse
+					best.NewPrefillTokens = remTok
+					best.ChosenTTFTMs = round3(suffMs + hw.SlotSwitchMs)
+					best.ChosenJoules = round4(expJ)
+					best.DecodeExtraTaxMs = round3(decodeTaxMs)
+					best.DecodeExtraTaxJoules = round4(decodeTaxJ)
+					best.Reason = "speculative idle-slot pre-warm passes strict energy-conserving and latency probability gates"
+				}
 			}
-			best.Reason = "speculative idle-slot pre-warm passes dual time and Joule probability gates"
-		} else if allowed && (best.ChosenAction == ActionRestoreL1 || best.ChosenAction == ActionRestoreL2) {
-			best.SpeculationAllowed = true
 		}
 	}
 
@@ -449,14 +547,14 @@ func EvaluateBreakEven(spec ModelKVSpec, hw HardwareProfile, in BreakEvenInput) 
 
 func round3(v float64) float64 {
 	if math.IsInf(v, 0) || math.IsNaN(v) {
-		return 0
+		return -1
 	}
 	return math.Round(v*1000.0) / 1000.0
 }
 
 func round4(v float64) float64 {
 	if math.IsInf(v, 0) || math.IsNaN(v) {
-		return 0
+		return -1
 	}
 	return math.Round(v*10000.0) / 10000.0
 }

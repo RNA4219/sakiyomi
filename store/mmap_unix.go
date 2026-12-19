@@ -3,6 +3,7 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"sync"
 	"syscall"
@@ -10,7 +11,7 @@ import (
 
 // MappedFile holds a zero-copy read-only POSIX mmap view on Linux and macOS.
 type MappedFile struct {
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	file   *os.File
 	mapped []byte
 	data   []byte
@@ -28,10 +29,15 @@ func OpenMmap(path string) (*MappedFile, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	size := int(st.Size())
-	if size == 0 {
+	size64 := st.Size()
+	if size64 == 0 {
 		return &MappedFile{file: f, data: []byte{}}, nil
 	}
+	if size64 < 0 || uint64(size64) > uint64(^uint(0)>>1) {
+		_ = f.Close()
+		return nil, errors.New("store: file exceeds platform address space")
+	}
+	size := int(size64)
 	b, err := syscall.Mmap(int(f.Fd()), 0, size, syscall.PROT_READ, syscall.MAP_SHARED)
 	if err != nil {
 		_ = f.Close()
@@ -44,8 +50,13 @@ func OpenMmap(path string) (*MappedFile, error) {
 	}, nil
 }
 
-// Bytes returns the zero-copy read-only byte slice backed by OS virtual memory.
+// Bytes returns the zero-copy read-only byte slice backed by OS virtual memory (or nil once closed).
 func (m *MappedFile) Bytes() []byte {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed {
+		return nil
+	}
 	return m.data
 }
 

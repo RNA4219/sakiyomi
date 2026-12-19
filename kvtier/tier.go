@@ -98,12 +98,14 @@ type SlotLease struct {
 	SaltHash         string         `json:"salt_hash"`
 	Tokens           []int32        `json:"tokens,omitempty"`
 	BlockHashes      []string       `json:"block_hashes,omitempty"`
+	FactDigests      []string       `json:"fact_digests,omitempty"`
 	SnapshotFile     string         `json:"snapshot_file,omitempty"`
+	PendingErase     bool           `json:"pending_erase,omitempty"`
 	QuarantineReason string         `json:"quarantine_reason,omitempty"`
 	UpdatedAtUnixMs  int64          `json:"updated_at_unix_ms"`
 }
 
-// TierRecord stores a verified KV block or whole-slot tensor image in L1 DRAM or L2 NVMe.
+// TierRecord stores a verified KV block or whole-slot checkpoint manifest in L1 DRAM or L2 NVMe.
 type TierRecord struct {
 	BlockHash       string         `json:"block_hash"`
 	ParentHash      string         `json:"parent_hash,omitempty"`
@@ -112,6 +114,8 @@ type TierRecord struct {
 	State           LifecycleState `json:"state"`
 	Epoch           uint64         `json:"epoch"`
 	Tokens          []int32        `json:"tokens"`
+	FactDigests     []string       `json:"fact_digests,omitempty"`
+	SnapshotFile    string         `json:"snapshot_file,omitempty"`
 	PayloadBytes    []byte         `json:"-"`
 	DiskPath        string         `json:"disk_path,omitempty"`
 	SizeBytes       int64          `json:"size_bytes"`
@@ -129,12 +133,14 @@ type ResidencyMatch struct {
 	L0ReusableTokens int      `json:"l0_reusable_tokens"`
 	L1ReusableTokens int      `json:"l1_reusable_tokens"`
 	L2ReusableTokens int      `json:"l2_reusable_tokens"`
+	L1SnapshotFile   string   `json:"l1_snapshot_file,omitempty"`
+	L2SnapshotFile   string   `json:"l2_snapshot_file,omitempty"`
 	IdleSlotID       int      `json:"idle_slot_id"`
 	MatchedBlocksL1  []string `json:"matched_blocks_l1,omitempty"`
 	MatchedBlocksL2  []string `json:"matched_blocks_l2,omitempty"`
 }
 
-// Manager coordinates L0 VRAM slot leases, L1 DRAM arena, and L2 NVMe content-addressed KV storage.
+// Manager coordinates L0 VRAM slot leases, L1 DRAM arena, L2 NVMe CAS KV storage, and fact->tier residency maps.
 type Manager struct {
 	mu           sync.RWMutex
 	blockSize    int
@@ -194,8 +200,81 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	}, nil
 }
 
+// RestorePersistedSlot reconstructs a persisted slot state (preserving monotonic Epoch and QUARANTINED status).
+func (m *Manager) RestorePersistedSlot(lease SlotLease, salt ExecutionSalt) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if lease.SlotID < 0 || lease.SlotID >= len(m.slots) {
+		return
+	}
+	sl := m.slots[lease.SlotID]
+	sl.Epoch = lease.Epoch
+	sl.State = lease.State
+	sl.SaltHash = lease.SaltHash
+	sl.SnapshotFile = lease.SnapshotFile
+	sl.PendingErase = lease.PendingErase
+	sl.QuarantineReason = lease.QuarantineReason
+	sl.FactDigests = append([]string(nil), lease.FactDigests...)
+	if lease.State == StateReady && len(lease.Tokens) > 0 {
+		sl.Tokens = append([]int32(nil), lease.Tokens...)
+		sl.BlockHashes = ComputeChainedBlockHashes(salt, sl.Tokens, m.blockSize)
+	} else {
+		sl.Tokens = nil
+		sl.BlockHashes = nil
+		if sl.State == StateStaging {
+			sl.State = StateAbsent
+		}
+	}
+	sl.UpdatedAtUnixMs = time.Now().UnixMilli()
+}
+
+// ExportSlotLeases returns a deep copy of all SlotLease states (including Tokens and QUARANTINED states) for persistence.
+func (m *Manager) ExportSlotLeases() []SlotLease {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]SlotLease, len(m.slots))
+	for i, s := range m.slots {
+		cp := *s
+		cp.Tokens = append([]int32(nil), s.Tokens...)
+		cp.BlockHashes = append([]string(nil), s.BlockHashes...)
+		cp.FactDigests = append([]string(nil), s.FactDigests...)
+		out[i] = cp
+	}
+	return out
+}
+
+// ReconcileWithLiveSlots invalidates local slot metadata if a live inference server slot was externally wiped or shrunk.
+func (m *Manager) ReconcileWithLiveSlots(live []int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, cachedToks := range live {
+		if i < 0 || i >= len(m.slots) {
+			continue
+		}
+		sl := m.slots[i]
+		if sl.State != StateReady {
+			continue
+		}
+		if cachedToks == 0 && len(sl.Tokens) > 0 {
+			sl.Epoch++
+			sl.State = StateAbsent
+			sl.Tokens = nil
+			sl.BlockHashes = nil
+			sl.FactDigests = nil
+			sl.UpdatedAtUnixMs = time.Now().UnixMilli()
+		} else if cachedToks > 0 && cachedToks < len(sl.Tokens) {
+			sl.Epoch++
+			sl.Tokens = sl.Tokens[:cachedToks]
+			numBlk := cachedToks / m.blockSize
+			if numBlk < len(sl.BlockHashes) {
+				sl.BlockHashes = sl.BlockHashes[:numBlk]
+			}
+			sl.UpdatedAtUnixMs = time.Now().UnixMilli()
+		}
+	}
+}
+
 // BeginSlotStaging increments the slot's monotonic epoch and moves it to STAGING.
-// Quarantined slots reject staging until explicitly erased and reset.
 func (m *Manager) BeginSlotStaging(slotID int) (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -203,26 +282,81 @@ func (m *Manager) BeginSlotStaging(slotID int) (uint64, error) {
 		return 0, fmt.Errorf("kvtier: invalid slot_id %d", slotID)
 	}
 	sl := m.slots[slotID]
-	if sl.State == StateQuarantined {
-		return 0, fmt.Errorf("kvtier: slot %d is QUARANTINED (%s); erase required before reuse", slotID, sl.QuarantineReason)
+	if sl.State == StateQuarantined || sl.PendingErase {
+		return 0, fmt.Errorf("kvtier: slot %d is QUARANTINED (%s); physical erase required before reuse", slotID, sl.QuarantineReason)
 	}
 	sl.Epoch++
 	sl.State = StateStaging
 	sl.Tokens = nil
 	sl.BlockHashes = nil
+	sl.FactDigests = nil
 	sl.UpdatedAtUnixMs = time.Now().UnixMilli()
 	return sl.Epoch, nil
 }
 
+// ClaimIdleStagingSlot atomically selects an idle/evictable slot and transitions it to STAGING in a single lock acquisition
+// (eliminating TOCTOU double-prewarm races between concurrent speculative goroutines).
+func (m *Manager) ClaimIdleStagingSlot(excludeSlotID int) (slotID int, epoch uint64, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	target := -1
+	for _, sl := range m.slots {
+		if sl.State == StateAbsent && !sl.PendingErase && sl.SlotID != excludeSlotID {
+			target = sl.SlotID
+			break
+		}
+	}
+	if target < 0 {
+		minTok := int(^uint(0) >> 1)
+		for _, sl := range m.slots {
+			if sl.State == StateReady && !sl.PendingErase && sl.SlotID != excludeSlotID && len(sl.Tokens) < minTok {
+				minTok = len(sl.Tokens)
+				target = sl.SlotID
+			}
+		}
+	}
+	if target < 0 {
+		return -1, 0, errors.New("kvtier: no available non-quarantined staging slot")
+	}
+	sl := m.slots[target]
+	sl.Epoch++
+	sl.State = StateStaging
+	sl.Tokens = nil
+	sl.BlockHashes = nil
+	sl.FactDigests = nil
+	sl.UpdatedAtUnixMs = time.Now().UnixMilli()
+	return target, sl.Epoch, nil
+}
+
+// AbortSlotStaging rolls back a cancelled/timed-out STAGING attempt cleanly without permanently quarantining healthy slots
+// when the operation failed before mutating device tensors (e.g., HTTP 501 or pre-dispatch timeout).
+func (m *Manager) AbortSlotStaging(slotID int, epoch uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if slotID < 0 || slotID >= len(m.slots) {
+		return
+	}
+	sl := m.slots[slotID]
+	if sl.Epoch == epoch && sl.State == StateStaging {
+		sl.Epoch++
+		sl.State = StateAbsent
+		sl.Tokens = nil
+		sl.BlockHashes = nil
+		sl.FactDigests = nil
+		sl.UpdatedAtUnixMs = time.Now().UnixMilli()
+	}
+}
+
 // CommitSlotReady publishes a verified token prefix on slotID ONLY if epoch matches the active staging epoch.
-func (m *Manager) CommitSlotReady(slotID int, epoch uint64, salt ExecutionSalt, tokens []int32, snapshotFile string) error {
+func (m *Manager) CommitSlotReady(slotID int, epoch uint64, salt ExecutionSalt, tokens []int32, snapshotFile string, factDigests ...[]string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if slotID < 0 || slotID >= len(m.slots) {
 		return fmt.Errorf("kvtier: invalid slot_id %d", slotID)
 	}
 	sl := m.slots[slotID]
-	if sl.State == StateQuarantined {
+	if sl.State == StateQuarantined || sl.PendingErase {
 		return fmt.Errorf("kvtier: slot %d is QUARANTINED; late commit rejected", slotID)
 	}
 	if sl.Epoch != epoch || sl.State != StateStaging {
@@ -236,6 +370,9 @@ func (m *Manager) CommitSlotReady(slotID int, epoch uint64, salt ExecutionSalt, 
 	sl.Tokens = tokCopy
 	sl.BlockHashes = ComputeChainedBlockHashes(salt, tokCopy, m.blockSize)
 	sl.SnapshotFile = snapshotFile
+	if len(factDigests) > 0 {
+		sl.FactDigests = append([]string(nil), factDigests[0]...)
+	}
 	sl.QuarantineReason = ""
 	sl.UpdatedAtUnixMs = time.Now().UnixMilli()
 	return nil
@@ -251,14 +388,16 @@ func (m *Manager) QuarantineSlot(slotID int, reason string) error {
 	sl := m.slots[slotID]
 	sl.Epoch++
 	sl.State = StateQuarantined
+	sl.PendingErase = true
 	sl.Tokens = nil
 	sl.BlockHashes = nil
+	sl.FactDigests = nil
 	sl.QuarantineReason = reason
 	sl.UpdatedAtUnixMs = time.Now().UnixMilli()
 	return nil
 }
 
-// ResetSlotAfterErase clears a quarantined or active slot back to ABSENT with a bumped monotonic epoch.
+// ResetSlotAfterErase clears a quarantined or active slot back to ABSENT AFTER physical `EraseSlotKV` succeeds.
 func (m *Manager) ResetSlotAfterErase(slotID int) (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -268,17 +407,62 @@ func (m *Manager) ResetSlotAfterErase(slotID int) (uint64, error) {
 	sl := m.slots[slotID]
 	sl.Epoch++
 	sl.State = StateAbsent
+	sl.PendingErase = false
 	sl.SaltHash = ""
 	sl.Tokens = nil
 	sl.BlockHashes = nil
+	sl.FactDigests = nil
 	sl.SnapshotFile = ""
 	sl.QuarantineReason = ""
 	sl.UpdatedAtUnixMs = time.Now().UnixMilli()
 	return sl.Epoch, nil
 }
 
-// PutL1Block stages and publishes a complete KV block/snapshot into L1 DRAM with S3-FIFO eviction.
-func (m *Manager) PutL1Block(salt ExecutionSalt, blockHash, parentHash string, tokens []int32, payload []byte, savingJoules float64) ([]string, error) {
+// ResidencyBonusMap builds a real-time `RevisionDigest -> BM25F residency bonus` lookup table for Stage-1 retrieval
+// (`L0_VRAM: +0.35`, `L1_DRAM: +0.20`, `L2_NVME: +0.10`) scoped strictly to matching `salt`.
+func (m *Manager) ResidencyBonusMap(salt ExecutionSalt) map[string]float64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	saltDigest := salt.Digest()
+	saltHex := hex.EncodeToString(saltDigest[:16])
+	bonuses := make(map[string]float64)
+
+	for _, r2 := range m.l2Records {
+		if r2.State == StateReady && r2.SaltHash == saltHex {
+			for _, fd := range r2.FactDigests {
+				if fd != "" && bonuses[fd] < 0.10 {
+					bonuses[fd] = 0.10
+				}
+			}
+		}
+	}
+	for _, r1 := range m.l1Records {
+		if r1.State == StateReady && r1.SaltHash == saltHex {
+			for _, fd := range r1.FactDigests {
+				if fd != "" && bonuses[fd] < 0.20 {
+					bonuses[fd] = 0.20
+				}
+			}
+		}
+	}
+	for _, sl := range m.slots {
+		if sl.State == StateReady && sl.SaltHash == saltHex {
+			for _, fd := range sl.FactDigests {
+				if fd != "" && bonuses[fd] < 0.35 {
+					bonuses[fd] = 0.35
+				}
+			}
+		}
+	}
+	if len(bonuses) == 0 {
+		return nil
+	}
+	return bonuses
+}
+
+// PutL1Block stages and publishes a verified KV block/checkpoint into L1 DRAM with S3-FIFO eviction.
+func (m *Manager) PutL1Block(salt ExecutionSalt, blockHash, parentHash string, tokens []int32, payload []byte, savingJoules float64, meta ...string) ([]string, error) {
 	if blockHash == "" {
 		return nil, errors.New("kvtier: empty block_hash")
 	}
@@ -294,6 +478,15 @@ func (m *Manager) PutL1Block(salt ExecutionSalt, blockHash, parentHash string, t
 	tokCopy := make([]int32, len(tokens))
 	copy(tokCopy, tokens)
 
+	snapFile := ""
+	var factDigests []string
+	if len(meta) > 0 {
+		snapFile = meta[0]
+		if len(meta) > 1 {
+			factDigests = append([]string(nil), meta[1:]...)
+		}
+	}
+
 	size := int64(len(payCopy))
 	if size <= 0 {
 		size = int64(len(tokCopy) * 4)
@@ -306,6 +499,8 @@ func (m *Manager) PutL1Block(salt ExecutionSalt, blockHash, parentHash string, t
 		State:           StateReady,
 		Epoch:           m.tierEpochSeq,
 		Tokens:          tokCopy,
+		FactDigests:     factDigests,
+		SnapshotFile:    snapFile,
 		PayloadBytes:    payCopy,
 		SizeBytes:       size,
 		PayloadSHA256:   hex.EncodeToString(sum[:]),
@@ -341,8 +536,9 @@ func validateSafeKey(key string) error {
 	return nil
 }
 
-// PutL2NVMeBlock atomically writes a framed, checksummed (.skkv) KV block/snapshot to L2 NVMe without corrupting existing copies on failure.
-func (m *Manager) PutL2NVMeBlock(salt ExecutionSalt, blockHash, parentHash string, tokens []int32, payload []byte, savingJoules float64) ([]string, error) {
+// PutL2NVMeBlock atomically writes a fsynced, checksummed (.skkv) KV block/snapshot manifest to L2 NVMe
+// performing disk I/O OUTSIDE the global manager lock so concurrent readers never stall on NVMe writes.
+func (m *Manager) PutL2NVMeBlock(salt ExecutionSalt, blockHash, parentHash string, tokens []int32, payload []byte, savingJoules float64, meta ...string) ([]string, error) {
 	if err := validateSafeKey(blockHash); err != nil {
 		return nil, err
 	}
@@ -357,10 +553,7 @@ func (m *Manager) PutL2NVMeBlock(salt ExecutionSalt, blockHash, parentHash strin
 		return nil, err
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	finalPath := filepath.Join(m.l2Dir, blockHash+".skkv")
+	// Perform temp-file write + fsync OUTSIDE m.mu!
 	tmpFile, err := os.CreateTemp(m.l2Dir, ".staging-*.skkv.tmp")
 	if err != nil {
 		return nil, fmt.Errorf("kvtier: create staging l2 file: %w", err)
@@ -371,10 +564,32 @@ func (m *Manager) PutL2NVMeBlock(salt ExecutionSalt, blockHash, parentHash strin
 		_ = os.Remove(tmpPath)
 		return nil, fmt.Errorf("kvtier: write staging l2 file: %w", err)
 	}
-	_ = tmpFile.Close()
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("kvtier: fsync staging l2 file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("kvtier: close staging l2 file: %w", err)
+	}
+
+	snapFile := ""
+	var factDigests []string
+	if len(meta) > 0 {
+		snapFile = meta[0]
+		if len(meta) > 1 {
+			factDigests = append([]string(nil), meta[1:]...)
+		}
+	}
+
+	m.mu.Lock()
+	var unlinkPaths []string
+	finalPath := filepath.Join(m.l2Dir, blockHash+".skkv")
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		_ = os.Remove(finalPath)
 		if err2 := os.Rename(tmpPath, finalPath); err2 != nil {
+			m.mu.Unlock()
 			_ = os.Remove(tmpPath)
 			return nil, fmt.Errorf("kvtier: commit l2 file rename: %w", err2)
 		}
@@ -392,6 +607,8 @@ func (m *Manager) PutL2NVMeBlock(salt ExecutionSalt, blockHash, parentHash strin
 		State:           StateReady,
 		Epoch:           m.tierEpochSeq,
 		Tokens:          tokCopy,
+		FactDigests:     factDigests,
+		SnapshotFile:    snapFile,
 		DiskPath:        finalPath,
 		SizeBytes:       size,
 		PayloadSHA256:   shaHex,
@@ -406,35 +623,148 @@ func (m *Manager) PutL2NVMeBlock(salt ExecutionSalt, blockHash, parentHash strin
 		DirectSavingJoules: savingJoules,
 	}, m.activeL0BlockSetLocked())
 	for _, ev := range evicted {
-		if old, ok := m.l2Records[ev]; ok && old.DiskPath != "" {
-			_ = os.Remove(old.DiskPath)
+		if old, ok := m.l2Records[ev]; ok && old.DiskPath != "" && ev != blockHash {
+			unlinkPaths = append(unlinkPaths, old.DiskPath)
 		}
 		delete(m.l2Records, ev)
+	}
+	m.mu.Unlock()
+
+	for _, p := range unlinkPaths {
+		_ = os.Remove(p)
 	}
 	return evicted, nil
 }
 
-// LoadVerifiedL2Block reads and cryptographically verifies an L2 NVMe (.skkv) image before promotion.
+// LoadExistingL2Directory scans `l2Dir/*.skkv` at CLI startup so cross-process L2 NVMe checkpoints remain warm.
+func (m *Manager) LoadExistingL2Directory(salt ExecutionSalt, blockByteEst int64) int {
+	if m.l2Dir == "" {
+		return 0
+	}
+	entries, err := os.ReadDir(m.l2Dir)
+	if err != nil {
+		return 0
+	}
+	saltDigest := salt.Digest()
+	saltHex := hex.EncodeToString(saltDigest[:16])
+	loaded := 0
+	for _, de := range entries {
+		if de.IsDir() || filepath.Ext(de.Name()) != ".skkv" {
+			continue
+		}
+		bh := de.Name()[:len(de.Name())-len(".skkv")]
+		if validateSafeKey(bh) != nil {
+			continue
+		}
+		fullPath := filepath.Join(m.l2Dir, de.Name())
+		raw, rErr := os.ReadFile(fullPath)
+		if rErr != nil {
+			continue
+		}
+		toks, pay, shaHex, dErr := decodeAndVerifyKVFrame(saltDigest, raw)
+		if dErr != nil {
+			continue
+		}
+		var snapFile string
+		var factDigests []string
+		var prevHash string
+		// Parse optional JSON manifest payload if stored by sakiyomi checkpointing.
+		if len(pay) > 0 && pay[0] == '{' {
+			prevHash, snapFile, factDigests = parseManifestPayload(pay)
+		}
+		size := int64(len(raw))
+		if blockByteEst > size {
+			size = blockByteEst
+		}
+		m.mu.Lock()
+		m.tierEpochSeq++
+		m.l2Records[bh] = &TierRecord{
+			BlockHash:       bh,
+			ParentHash:      prevHash,
+			SaltHash:        saltHex,
+			Tier:            TierL2NVMe,
+			State:           StateReady,
+			Epoch:           m.tierEpochSeq,
+			Tokens:          toks,
+			FactDigests:     factDigests,
+			SnapshotFile:    snapFile,
+			DiskPath:        fullPath,
+			SizeBytes:       size,
+			PayloadSHA256:   shaHex,
+			SavingJoules:    1.5,
+			UpdatedAtUnixMs: time.Now().UnixMilli(),
+		}
+		_ = m.l2Policy.Admit(S3Entry{
+			Key:                bh,
+			ParentKey:          prevHash,
+			Tier:               TierL2NVMe,
+			SizeBytes:          size,
+			DirectSavingJoules: 1.5,
+		}, m.activeL0BlockSetLocked())
+		m.mu.Unlock()
+		loaded++
+	}
+	return loaded
+}
+
+func parseManifestPayload(pay []byte) (parentHash, snapshotFile string, factDigests []string) {
+	// Lightweight zero-reflection scanner for {"parent":"...","snapshot":"...","facts":[...]}
+	s := string(pay)
+	extractStr := func(key string) string {
+		needle := `"` + key + `":"`
+		idx := bytes.Index(pay, []byte(needle))
+		if idx < 0 {
+			return ""
+		}
+		rest := s[idx+len(needle):]
+		end := 0
+		for end < len(rest) && rest[end] != '"' {
+			end++
+		}
+		return rest[:end]
+	}
+	parentHash = extractStr("parent")
+	snapshotFile = extractStr("snapshot")
+	fIdx := bytes.Index(pay, []byte(`"facts":[`))
+	if fIdx >= 0 {
+		rest := s[fIdx+len(`"facts":[`):]
+		if closeIdx := bytes.IndexByte([]byte(rest), ']'); closeIdx >= 0 {
+			inner := rest[:closeIdx]
+			cur := ""
+			inQ := false
+			for i := 0; i < len(inner); i++ {
+				if inner[i] == '"' {
+					if inQ && cur != "" {
+						factDigests = append(factDigests, cur)
+						cur = ""
+					}
+					inQ = !inQ
+				} else if inQ {
+					cur += string(inner[i])
+				}
+			}
+		}
+	}
+	return parentHash, snapshotFile, factDigests
+}
+
+// LoadVerifiedL2Block reads and cryptographically verifies a READY registered L2 NVMe (.skkv) image
+// (never falling back to unregistered or QUARANTINED disk files!).
 func (m *Manager) LoadVerifiedL2Block(salt ExecutionSalt, blockHash string) ([]int32, []byte, error) {
 	if err := validateSafeKey(blockHash); err != nil {
 		return nil, nil, err
 	}
 	m.mu.RLock()
 	rec, ok := m.l2Records[blockHash]
-	var path string
-	var expectedSHA string
-	if ok && rec.State == StateReady {
-		path = rec.DiskPath
-		expectedSHA = rec.PayloadSHA256
+	if !ok || rec.State != StateReady || rec.DiskPath == "" {
+		m.mu.RUnlock()
+		return nil, nil, fmt.Errorf("kvtier: block %s absent or not READY in L2 ledger", blockHash)
 	}
+	path := rec.DiskPath
+	expectedSHA := rec.PayloadSHA256
+	expectedEpoch := rec.Epoch
 	m.mu.RUnlock()
 
-	if path == "" {
-		if m.l2Dir == "" {
-			return nil, nil, fmt.Errorf("kvtier: block %s absent from L2", blockHash)
-		}
-		path = filepath.Join(m.l2Dir, blockHash+".skkv")
-	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("kvtier: read l2 file: %w", err)
@@ -447,27 +777,74 @@ func (m *Manager) LoadVerifiedL2Block(salt ExecutionSalt, blockHash string) ([]i
 		return nil, nil, fmt.Errorf("kvtier: l2 sha256 mismatch (got %s, expected %s)", shaHex, expectedSHA)
 	}
 	m.mu.Lock()
-	m.l2Policy.RecordHit(blockHash)
+	if cur, stillOK := m.l2Records[blockHash]; stillOK && cur.State == StateReady && cur.Epoch == expectedEpoch {
+		m.l2Policy.RecordHit(blockHash)
+	} else {
+		m.mu.Unlock()
+		return nil, nil, fmt.Errorf("kvtier: block %s invalidated concurrently during L2 read", blockHash)
+	}
 	m.mu.Unlock()
 	return tokens, payload, nil
 }
 
-// PromoteL2ToL1 verifies an L2 NVMe block and promotes it into L1 DRAM without deleting the verified L2 image.
+// PromoteL2ToL1 verifies an L2 NVMe block and promotes it into L1 DRAM atomically with epoch check
+// so an invalidated L2 block can NEVER resurrect as an immortal rootless L1 block (`TOCTOU` prevention).
 func (m *Manager) PromoteL2ToL1(salt ExecutionSalt, blockHash string) error {
+	m.mu.RLock()
+	rec, ok := m.l2Records[blockHash]
+	if !ok || rec.State != StateReady {
+		m.mu.RUnlock()
+		return fmt.Errorf("kvtier: block %s not READY in L2", blockHash)
+	}
+	startEpoch := rec.Epoch
+	m.mu.RUnlock()
+
 	tokens, payload, err := m.LoadVerifiedL2Block(salt, blockHash)
 	if err != nil {
 		return err
 	}
-	m.mu.RLock()
-	parent := ""
-	savingJ := 1.0
-	if rec, ok := m.l2Records[blockHash]; ok {
-		parent = rec.ParentHash
-		savingJ = rec.SavingJoules
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, stillOK := m.l2Records[blockHash]
+	if !stillOK || cur.State != StateReady || cur.Epoch != startEpoch {
+		return fmt.Errorf("kvtier: block %s invalidated before L1 promotion commit", blockHash)
 	}
-	m.mu.RUnlock()
-	_, err = m.PutL1Block(salt, blockHash, parent, tokens, payload, savingJ)
-	return err
+	m.tierEpochSeq++
+	saltDigest := salt.Digest()
+	saltHex := hex.EncodeToString(saltDigest[:16])
+	sum := sha256.Sum256(payload)
+	size := int64(len(payload))
+	if size <= 0 {
+		size = int64(len(tokens) * 4)
+	}
+	m.l1Records[blockHash] = &TierRecord{
+		BlockHash:       blockHash,
+		ParentHash:      cur.ParentHash,
+		SaltHash:        saltHex,
+		Tier:            TierL1DRAM,
+		State:           StateReady,
+		Epoch:           m.tierEpochSeq,
+		Tokens:          append([]int32(nil), tokens...),
+		FactDigests:     append([]string(nil), cur.FactDigests...),
+		SnapshotFile:    cur.SnapshotFile,
+		PayloadBytes:    append([]byte(nil), payload...),
+		SizeBytes:       size,
+		PayloadSHA256:   hex.EncodeToString(sum[:]),
+		SavingJoules:    cur.SavingJoules,
+		UpdatedAtUnixMs: time.Now().UnixMilli(),
+	}
+	evicted := m.l1Policy.Admit(S3Entry{
+		Key:                blockHash,
+		ParentKey:          cur.ParentHash,
+		Tier:               TierL1DRAM,
+		SizeBytes:          size,
+		DirectSavingJoules: cur.SavingJoules,
+	}, m.activeL0BlockSetLocked())
+	for _, ev := range evicted {
+		delete(m.l1Records, ev)
+	}
+	return nil
 }
 
 // MatchBestPrefix inspects live L0 slots, L1 DRAM blocks, and L2 NVMe blocks read-only without mutating S3-FIFO hit counters.
@@ -486,7 +863,7 @@ func (m *Manager) MatchBestPrefix(salt ExecutionSalt, tokens []int32) ResidencyM
 
 	// 1. Inspect L0 VRAM slots (exact token-by-token contiguous causal LCP on READY matching-salt slots).
 	for _, sl := range m.slots {
-		if sl.State == StateAbsent && res.IdleSlotID == -1 {
+		if sl.State == StateAbsent && !sl.PendingErase && res.IdleSlotID == -1 {
 			res.IdleSlotID = sl.SlotID
 		}
 		if sl.State != StateReady || sl.SaltHash != saltHex {
@@ -500,10 +877,9 @@ func (m *Manager) MatchBestPrefix(salt ExecutionSalt, tokens []int32) ResidencyM
 		}
 	}
 	if res.IdleSlotID == -1 {
-		// Fall back to least-populated READY slot as staging candidate if no ABSENT slot exists.
 		minTok := int(^uint(0) >> 1)
 		for _, sl := range m.slots {
-			if sl.State == StateReady && sl.SlotID != res.BestL0SlotID && len(sl.Tokens) < minTok {
+			if sl.State == StateReady && !sl.PendingErase && sl.SlotID != res.BestL0SlotID && len(sl.Tokens) < minTok {
 				minTok = len(sl.Tokens)
 				res.IdleSlotID = sl.SlotID
 			}
@@ -519,6 +895,9 @@ func (m *Manager) MatchBestPrefix(salt ExecutionSalt, tokens []int32) ResidencyM
 			if r1, ok := m.l1Records[bh]; ok && r1.State == StateReady && r1.SaltHash == saltHex {
 				res.L1ReusableTokens = (i + 1) * m.blockSize
 				res.MatchedBlocksL1 = append(res.MatchedBlocksL1, bh)
+				if r1.SnapshotFile != "" {
+					res.L1SnapshotFile = r1.SnapshotFile
+				}
 			} else {
 				l1Contig = false
 			}
@@ -527,6 +906,9 @@ func (m *Manager) MatchBestPrefix(salt ExecutionSalt, tokens []int32) ResidencyM
 			if r2, ok := m.l2Records[bh]; ok && r2.State == StateReady && r2.SaltHash == saltHex {
 				res.L2ReusableTokens = (i + 1) * m.blockSize
 				res.MatchedBlocksL2 = append(res.MatchedBlocksL2, bh)
+				if r2.SnapshotFile != "" {
+					res.L2SnapshotFile = r2.SnapshotFile
+				}
 			} else {
 				l2Contig = false
 			}
@@ -553,6 +935,48 @@ func (m *Manager) RecordCommittedHits(l1Blocks, l2Blocks []string) {
 	}
 }
 
+// TruncateSlotsAtToken truncates L0 slots at `keepTokens` (e.g. when a trailing sub-block tail token mutates).
+// Slots truncated to 0 tokens are marked PendingErase/QUARANTINED if markEraseOnZero is true so physical VRAM is wiped.
+func (m *Manager) TruncateSlotsAtToken(salt ExecutionSalt, keepTokens int, markEraseOnZero bool) []int {
+	if keepTokens < 0 {
+		keepTokens = 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	saltDigest := salt.Digest()
+	saltHex := hex.EncodeToString(saltDigest[:16])
+	var truncated []int
+	for _, sl := range m.slots {
+		if sl.State != StateReady || (saltHex != "" && sl.SaltHash != saltHex) {
+			continue
+		}
+		if len(sl.Tokens) > keepTokens {
+			sl.Epoch++
+			if keepTokens == 0 {
+				sl.Tokens = nil
+				sl.BlockHashes = nil
+				sl.FactDigests = nil
+				if markEraseOnZero {
+					sl.State = StateQuarantined
+					sl.PendingErase = true
+					sl.QuarantineReason = "root prefix invalidated; physical slot erase required"
+				} else {
+					sl.State = StateAbsent
+				}
+			} else {
+				sl.Tokens = sl.Tokens[:keepTokens]
+				numBlk := keepTokens / m.blockSize
+				if numBlk < len(sl.BlockHashes) {
+					sl.BlockHashes = sl.BlockHashes[:numBlk]
+				}
+			}
+			sl.UpdatedAtUnixMs = time.Now().UnixMilli()
+			truncated = append(truncated, sl.SlotID)
+		}
+	}
+	return truncated
+}
+
 // InvalidateSubtree removes a mutated block hash and all its causal descendants across L0, L1, and L2,
 // truncating matching L0 slots back to the last valid pre-divergence block boundary.
 func (m *Manager) InvalidateSubtree(mutatedBlockHash string) (invalidatedBlocks []string, truncatedSlots []int) {
@@ -560,7 +984,7 @@ func (m *Manager) InvalidateSubtree(mutatedBlockHash string) (invalidatedBlocks 
 		return nil, nil
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var unlinkPaths []string
 
 	dead := map[string]bool{mutatedBlockHash: true}
 	changed := true
@@ -586,7 +1010,7 @@ func (m *Manager) InvalidateSubtree(mutatedBlockHash string) (invalidatedBlocks 
 		m.l1Policy.removeEntryToGhost(k)
 		if r2, ok := m.l2Records[k]; ok {
 			if r2.DiskPath != "" {
-				_ = os.Remove(r2.DiskPath)
+				unlinkPaths = append(unlinkPaths, r2.DiskPath)
 			}
 			delete(m.l2Records, k)
 			m.l2Policy.removeEntryToGhost(k)
@@ -594,7 +1018,6 @@ func (m *Manager) InvalidateSubtree(mutatedBlockHash string) (invalidatedBlocks 
 	}
 	sort.Strings(invalidatedBlocks)
 
-	// Truncate any L0 slot whose block chain contains a dead block back to the exact divergence boundary.
 	for _, sl := range m.slots {
 		if sl.State != StateReady {
 			continue
@@ -607,20 +1030,27 @@ func (m *Manager) InvalidateSubtree(mutatedBlockHash string) (invalidatedBlocks 
 					sl.State = StateAbsent
 					sl.Tokens = nil
 					sl.BlockHashes = nil
+					sl.FactDigests = nil
 				} else {
 					sl.Epoch++
 					sl.Tokens = sl.Tokens[:keepTok]
 					sl.BlockHashes = sl.BlockHashes[:bi]
 				}
+				sl.UpdatedAtUnixMs = time.Now().UnixMilli()
 				truncatedSlots = append(truncatedSlots, sl.SlotID)
 				break
 			}
 		}
 	}
+	m.mu.Unlock()
+
+	for _, p := range unlinkPaths {
+		_ = os.Remove(p)
+	}
 	return invalidatedBlocks, truncatedSlots
 }
 
-// SnapshotStatus returns a point-in-time view of all slots and tier counts.
+// SnapshotStatus returns a point-in-time deep-copied view of all slots and tier counts (safe under `go test -race`).
 func (m *Manager) SnapshotStatus() map[string]any {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -628,6 +1058,16 @@ func (m *Manager) SnapshotStatus() map[string]any {
 	for i, s := range m.slots {
 		cp := *s
 		cp.Tokens = nil // omit bulky raw token slice in summary telemetry
+		if len(s.BlockHashes) > 0 {
+			cp.BlockHashes = append([]string(nil), s.BlockHashes...)
+		} else {
+			cp.BlockHashes = nil
+		}
+		if len(s.FactDigests) > 0 {
+			cp.FactDigests = append([]string(nil), s.FactDigests...)
+		} else {
+			cp.FactDigests = nil
+		}
 		slotViews[i] = cp
 	}
 	return map[string]any{

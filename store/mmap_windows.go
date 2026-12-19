@@ -12,12 +12,12 @@ import (
 
 // MappedFile holds a zero-copy read-only OS virtual memory mapping on Windows.
 type MappedFile struct {
-	mu      sync.Mutex
-	file    *os.File
-	mapH    syscall.Handle
-	addr    uintptr
-	data    []byte
-	closed  bool
+	mu     sync.RWMutex
+	file   *os.File
+	mapH   syscall.Handle
+	addr   uintptr
+	data   []byte
+	closed bool
 }
 
 // OpenMmap maps path read-only into the process address space with zero heap copy.
@@ -61,8 +61,13 @@ func OpenMmap(path string) (*MappedFile, error) {
 	}, nil
 }
 
-// Bytes returns the zero-copy read-only byte slice backed by OS virtual memory.
+// Bytes returns the zero-copy read-only byte slice backed by OS virtual memory (or nil once closed).
 func (m *MappedFile) Bytes() []byte {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed {
+		return nil
+	}
 	return m.data
 }
 
@@ -99,10 +104,7 @@ func (m *MappedFile) Close() error {
 
 //go:nocheckptr
 func osAddrToByteSlice(addr uintptr, n int) []byte {
-	hdr := struct {
-		addr uintptr
-		len  int
-		cap  int
-	}{addr, n, n}
-	return *(*[]byte)(unsafe.Pointer(&hdr))
+	// addr is OS virtual memory mapped via MapViewOfFile (outside the Go GC heap, pinned until UnmapViewOfFile).
+	p := *(*unsafe.Pointer)(unsafe.Pointer(&addr))
+	return unsafe.Slice((*byte)(p), n)
 }

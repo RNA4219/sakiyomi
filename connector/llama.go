@@ -3,6 +3,8 @@ package connector
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,11 +12,24 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 )
+
+const maxHTTPBodyBytes = 32 << 20 // 32 MiB response body cap
+
+var safeSnapshotRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// DefaultStopSequences terminates raw `/completion` decoding cleanly across ChatML (Qwen), DeepSeek, and Llama templates.
+var DefaultStopSequences = []string{
+	"<|im_end|>",
+	"<|endoftext|>",
+	"<｜end▁of▁sentence｜>",
+	"</s>",
+}
 
 // SlotStatus represents live telemetry for one inference server slot (`GET /slots`).
 type SlotStatus struct {
@@ -30,6 +45,7 @@ type SlotStatus struct {
 type RuntimeCapabilities struct {
 	Endpoint          string `json:"endpoint"`
 	ModelID           string `json:"model_id"`
+	KVQuantization    string `json:"kv_quantization,omitempty"`
 	TotalSlots        int    `json:"total_slots"`
 	ContextLength     int    `json:"context_length"`
 	ActiveDecodeSlots int    `json:"active_decode_slots"`
@@ -37,14 +53,34 @@ type RuntimeCapabilities struct {
 	BuildInfo         string `json:"build_info,omitempty"`
 }
 
+// ChatEnvelope captures the exact server-rendered Jinja chat template head/tail around user content
+// so `Tokenize`, `PreWarmSlotTokens`, `ComputeChainedBlockHashes`, and `CompleteWithSlot` operate in ONE identical token space.
+type ChatEnvelope struct {
+	Head           string `json:"head"`
+	Tail           string `json:"tail"`
+	TemplateDigest string `json:"template_digest"`
+}
+
+// WrapPrompt wraps userBody inside the chat template envelope (`Head + userBody + Tail`).
+func (e ChatEnvelope) WrapPrompt(userBody string) string {
+	return e.Head + userBody + e.Tail
+}
+
+// WrapPrefix wraps an immutable prefix (`Head + prefixBody`) without the assistant generation suffix,
+// guaranteeing `Tokens(WrapPrefix(P))` is a bit-exact prefix of `Tokens(WrapPrompt(P + TailBody))` up to BPE boundary!
+func (e ChatEnvelope) WrapPrefix(prefixBody string) string {
+	return e.Head + prefixBody
+}
+
 // CompletionRequest specifies a slot-pinned, prefix-cached generation call.
 type CompletionRequest struct {
-	Prompt      string  `json:"prompt"`
-	System      string  `json:"system,omitempty"`
-	SlotID      int     `json:"slot_id"`
-	MaxTokens   int     `json:"max_tokens"`
-	Temperature float64 `json:"temperature"`
-	CachePrompt bool    `json:"cache_prompt"`
+	Prompt       string  `json:"prompt"`
+	PromptTokens []int32 `json:"-"` // Optional pre-tokenized exact prompt tokens (eliminates server re-tokenize drift)
+	System       string  `json:"system,omitempty"`
+	SlotID       int     `json:"slot_id"`
+	MaxTokens    int     `json:"max_tokens"`
+	Temperature  float64 `json:"temperature"`
+	CachePrompt  bool    `json:"cache_prompt"`
 }
 
 // CompletionResult captures generated text plus ground-truth separated token & latency timings.
@@ -52,7 +88,7 @@ type CompletionResult struct {
 	Content         string  `json:"content"`
 	SlotID          int     `json:"slot_id"`
 	TotalPromptToks int     `json:"total_prompt_tokens"` // T_total = T_reuse + T_new
-	ReusedKVTooks   int     `json:"reused_kv_tokens"`    // T_reuse (`timings.cache_n`)
+	ReusedKVTokens  int     `json:"reused_kv_tokens"`    // T_reuse (`timings.cache_n`)
 	NewPrefillToks  int     `json:"new_prefill_tokens"`  // T_new (`timings.prompt_n`)
 	DecodedToks     int     `json:"decoded_tokens"`      // T_decode (`timings.predicted_n`)
 	TTFTMs          float64 `json:"ttft_ms"`             // Prefill / first-token ms
@@ -61,15 +97,16 @@ type CompletionResult struct {
 	WallMs          float64 `json:"wall_ms"`
 }
 
-// Runtime defines the inference & exact tokenization contract shared by live HTTP servers and offline tests.
+// Runtime defines the unified inference, chat-template, and exact tokenization contract.
 type Runtime interface {
 	ProbeCapabilities(ctx context.Context) (RuntimeCapabilities, error)
+	ResolveChatEnvelope(ctx context.Context, systemPrompt string) (ChatEnvelope, error)
 	Tokenize(ctx context.Context, text string, addSpecial bool) ([]int32, error)
 	QuerySlots(ctx context.Context) ([]SlotStatus, error)
 	SaveSlotKV(ctx context.Context, slotID int, filename string) error
 	RestoreSlotKV(ctx context.Context, slotID int, filename string) error
 	EraseSlotKV(ctx context.Context, slotID int) error
-	PreWarmSlot(ctx context.Context, slotID int, prompt string) (CompletionResult, error)
+	PreWarmSlot(ctx context.Context, slotID int, prompt string, promptTokens ...[]int32) (CompletionResult, error)
 	CompleteWithSlot(ctx context.Context, req CompletionRequest) (CompletionResult, error)
 }
 
@@ -80,62 +117,123 @@ type LlamaServerClient struct {
 	HTTPClient  *http.Client
 
 	mu                sync.Mutex
+	urlErr            error
 	slotSaveKnown     bool
 	slotSaveSupported bool
 	cachedModelID     string
+	cachedKVQuant     string
+	envelopeCache     map[string]ChatEnvelope
 	tokenCache        map[string][]int32
 	tokenCacheOrder   []string
 }
 
-// ValidateEndpointURL enforces loopback-only inference endpoints by default to prevent SSRF or prompt exfiltration.
+func isDisallowedRemoteIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+		// Block cloud metadata 169.254.0.0/16, unspecified 0.0.0.0/8, multicast, broadcast
+		if ip[0] == 0 || (ip[0] == 169 && ip[1] == 254) {
+			return true
+		}
+	}
+	return ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast()
+}
+
+// ValidateEndpointURL enforces clean base HTTP(S) URLs (no query/fragment smuggling) and loopback-only hosts by default.
 func ValidateEndpointURL(rawURL string, allowRemote bool) error {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return errors.New("connector: empty --llama-url")
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("connector: invalid --llama-url %q (must be http:// or https://)", rawURL)
 	}
-	if allowRemote {
-		return nil
+	if u.User != nil {
+		return errors.New("connector: embedded userinfo credentials in --llama-url blocked by SSRF guard")
 	}
 	host := strings.ToLower(u.Hostname())
-	if host == "localhost" {
-		return nil
+	if host == "" {
+		return errors.New("connector: missing hostname in --llama-url")
 	}
 	ip := net.ParseIP(host)
-	if ip != nil && ip.IsLoopback() {
-		return nil
+	if !allowRemote {
+		isLoopback := host == "localhost" || (ip != nil && ip.IsLoopback())
+		if !isLoopback {
+			return fmt.Errorf("connector: non-loopback --llama-url host %q blocked by SSRF guard (pass --allow-remote-llama to authorize)", host)
+		}
+	} else if ip != nil && !ip.IsLoopback() && isDisallowedRemoteIP(ip) {
+		return fmt.Errorf("connector: disallowed link-local/metadata/unspecified IP %q blocked by SSRF guard", host)
 	}
-	return fmt.Errorf("connector: non-loopback --llama-url host %q blocked by SSRF guard (pass --allow-remote-llama to authorize)", host)
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("connector: query string and fragment in --llama-url %q blocked by SSRF guard", rawURL)
+	}
+	cleanPath := strings.TrimRight(u.Path, "/")
+	if cleanPath != "" {
+		return fmt.Errorf("connector: non-root path %q in --llama-url blocked by SSRF endpoint-smuggling guard", u.Path)
+	}
+	return nil
 }
 
-// ValidateSnapshotFilename rejects path traversal or directory separators in --slot-save-path filenames.
+// ValidateSnapshotFilename rejects path traversal, directory separators, colons, or flag-like names in `--slot-save-path` filenames.
 func ValidateSnapshotFilename(name string) error {
 	if name == "" {
 		return nil
 	}
-	if strings.Contains(name, "..") || strings.ContainsAny(name, `/\:`) {
+	if strings.Contains(name, "..") || strings.ContainsAny(name, `/\:`) || !safeSnapshotRe.MatchString(name) {
 		return fmt.Errorf("connector: unsafe snapshot filename %q rejected", name)
 	}
 	return nil
 }
 
-// NewLlamaServerClient creates a client for `llama-server` enforcing loopback redirect SSRF checks by default.
+// NewLlamaServerClient creates a client for `llama-server` enforcing initial URL validation + dial-time DNS-rebinding SSRF checks.
 func NewLlamaServerClient(baseURL string, timeout time.Duration, allowRemote ...bool) *LlamaServerClient {
 	if timeout <= 0 {
 		timeout = 180 * time.Second
 	}
 	remoteOK := len(allowRemote) > 0 && allowRemote[0]
+	uErr := ValidateEndpointURL(baseURL, remoteOK)
+
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     60 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("connector: resolve %q: %w", host, err)
+			}
+			for _, ipa := range ips {
+				if !remoteOK && !ipa.IP.IsLoopback() {
+					return nil, fmt.Errorf("connector: DNS rebinding SSRF guard blocked non-loopback IP %s for host %q", ipa.IP.String(), host)
+				}
+				if remoteOK && !ipa.IP.IsLoopback() && isDisallowedRemoteIP(ipa.IP) {
+					return nil, fmt.Errorf("connector: SSRF guard blocked metadata/link-local IP %s", ipa.IP.String())
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+	}
+
 	c := &LlamaServerClient{
-		BaseURL:     strings.TrimRight(baseURL, "/"),
-		AllowRemote: remoteOK,
-		tokenCache:  make(map[string][]int32, 512),
+		BaseURL:       strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		AllowRemote:   remoteOK,
+		urlErr:        uErr,
+		envelopeCache: make(map[string]ChatEnvelope, 8),
+		tokenCache:    make(map[string][]int32, 512),
 	}
 	c.HTTPClient = &http.Client{
-		Timeout: timeout,
+		Timeout:   timeout,
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("connector: too many HTTP redirects")
-			}
-			return ValidateEndpointURL(req.URL.String(), c.AllowRemote)
+			return errors.New("connector: HTTP redirects are blocked by SSRF guard on inference endpoints")
 		},
 	}
 	return c
@@ -143,12 +241,21 @@ func NewLlamaServerClient(baseURL string, timeout time.Duration, allowRemote ...
 
 // ProbeCapabilities queries `/props` and `/slots` non-destructively.
 func (c *LlamaServerClient) ProbeCapabilities(ctx context.Context) (RuntimeCapabilities, error) {
+	if c.urlErr != nil {
+		return RuntimeCapabilities{}, c.urlErr
+	}
 	var props struct {
 		TotalSlots   int    `json:"total_slots"`
 		ModelAlias   string `json:"model_alias"`
 		ModelPath    string `json:"model_path"`
 		SlotSavePath string `json:"slot_save_path"`
 		BuildInfo    string `json:"build_info"`
+		DefaultGen   struct {
+			Params struct {
+				CacheTypeK string `json:"cache_type_k"`
+				CacheTypeV string `json:"cache_type_v"`
+			} `json:"params"`
+		} `json:"default_generation_settings"`
 	}
 	if err := c.getJSON(ctx, "/props", &props); err != nil {
 		return RuntimeCapabilities{}, err
@@ -160,6 +267,10 @@ func (c *LlamaServerClient) ProbeCapabilities(ctx context.Context) (RuntimeCapab
 	modelID := props.ModelAlias
 	if modelID == "" {
 		modelID = props.ModelPath
+	}
+	kvQuant := strings.TrimSpace(props.DefaultGen.Params.CacheTypeK)
+	if kvQuant == "" {
+		kvQuant = "q8_0"
 	}
 	nCtx := 0
 	active := 0
@@ -178,14 +289,20 @@ func (c *LlamaServerClient) ProbeCapabilities(ctx context.Context) (RuntimeCapab
 
 	c.mu.Lock()
 	if modelID != "" {
+		if c.cachedModelID != "" && c.cachedModelID != modelID {
+			c.tokenCache = make(map[string][]int32, 512)
+			c.tokenCacheOrder = nil
+			c.envelopeCache = make(map[string]ChatEnvelope, 8)
+		}
 		c.cachedModelID = modelID
 	}
+	c.cachedKVQuant = kvQuant
 	saveOK := props.SlotSavePath != ""
 	if c.slotSaveKnown {
 		saveOK = c.slotSaveSupported
 	} else if !saveOK {
 		// Modern llama-server omits slot_save_path from GET /props even when enabled;
-		// allow optimistic first restore/save probe until a 501 response proves unsupported.
+		// allow one optimistic save/restore probe until HTTP 501 proves unsupported.
 		saveOK = true
 	}
 	c.mu.Unlock()
@@ -193,6 +310,7 @@ func (c *LlamaServerClient) ProbeCapabilities(ctx context.Context) (RuntimeCapab
 	return RuntimeCapabilities{
 		Endpoint:          c.BaseURL,
 		ModelID:           modelID,
+		KVQuantization:    kvQuant,
 		TotalSlots:        totalSlots,
 		ContextLength:     nCtx,
 		ActiveDecodeSlots: active,
@@ -201,13 +319,68 @@ func (c *LlamaServerClient) ProbeCapabilities(ctx context.Context) (RuntimeCapab
 	}, nil
 }
 
-// Tokenize calls `POST /tokenize` on `llama-server` with an in-memory bounded exact-match cache.
-func (c *LlamaServerClient) Tokenize(ctx context.Context, text string, addSpecial bool) ([]int32, error) {
-	cacheKey := "0:" + text
-	if addSpecial {
-		cacheKey = "1:" + text
+// ResolveChatEnvelope queries `POST /apply-template` once per systemPrompt and caches the exact head/tail framing.
+func (c *LlamaServerClient) ResolveChatEnvelope(ctx context.Context, systemPrompt string) (ChatEnvelope, error) {
+	if c.urlErr != nil {
+		return ChatEnvelope{}, c.urlErr
 	}
 	c.mu.Lock()
+	key := c.cachedModelID + "\x00" + systemPrompt
+	if env, ok := c.envelopeCache[key]; ok {
+		c.mu.Unlock()
+		return env, nil
+	}
+	c.mu.Unlock()
+
+	const marker = "__SAKIYOMI_USER_CONTENT_8f4e2a__"
+	var msgs []map[string]string
+	if strings.TrimSpace(systemPrompt) != "" {
+		msgs = append(msgs, map[string]string{"role": "system", "content": systemPrompt})
+	}
+	msgs = append(msgs, map[string]string{"role": "user", "content": marker})
+
+	var resp struct {
+		Prompt string `json:"prompt"`
+	}
+	err := c.postJSON(ctx, "/apply-template", map[string]any{
+		"messages":             msgs,
+		"chat_template_kwargs": map[string]any{"enable_thinking": false},
+	}, &resp)
+
+	var env ChatEnvelope
+	if err == nil && strings.Contains(resp.Prompt, marker) {
+		parts := strings.SplitN(resp.Prompt, marker, 2)
+		env.Head = parts[0]
+		env.Tail = parts[1]
+	} else {
+		// Fallback deterministic ChatML envelope if endpoint does not expose /apply-template.
+		if strings.TrimSpace(systemPrompt) != "" {
+			env.Head = "<|im_start|>system\n" + systemPrompt + "<|im_end|>\n<|im_start|>user\n"
+		} else {
+			env.Head = "<|im_start|>user\n"
+		}
+		env.Tail = "<|im_end|>\n<|im_start|>assistant\n"
+	}
+	sum := sha256.Sum256([]byte(env.Head + "\x00" + env.Tail))
+	env.TemplateDigest = hex.EncodeToString(sum[:12])
+
+	c.mu.Lock()
+	c.envelopeCache[key] = env
+	c.mu.Unlock()
+	return env, nil
+}
+
+// Tokenize calls `POST /tokenize` on `llama-server` with a model-scoped bounded exact-match cache.
+func (c *LlamaServerClient) Tokenize(ctx context.Context, text string, addSpecial bool) ([]int32, error) {
+	if c.urlErr != nil {
+		return nil, c.urlErr
+	}
+	c.mu.Lock()
+	mID := c.cachedModelID
+	cacheKey := mID + "|0:" + text
+	if addSpecial {
+		cacheKey = mID + "|1:" + text
+	}
 	if c.tokenCache != nil {
 		if hit, ok := c.tokenCache[cacheKey]; ok {
 			cp := make([]int32, len(hit))
@@ -229,28 +402,34 @@ func (c *LlamaServerClient) Tokenize(ctx context.Context, text string, addSpecia
 		return nil, err
 	}
 
-	c.mu.Lock()
-	if c.tokenCache == nil {
-		c.tokenCache = make(map[string][]int32, 512)
-	}
-	if _, exists := c.tokenCache[cacheKey]; !exists {
-		for len(c.tokenCache) >= 4096 && len(c.tokenCacheOrder) > 0 {
-			evKey := c.tokenCacheOrder[0]
-			c.tokenCacheOrder = c.tokenCacheOrder[1:]
-			delete(c.tokenCache, evKey)
+	// Only cache prompts <= 64 KiB to avoid unbounded string key retention.
+	if len(text) <= 65536 {
+		c.mu.Lock()
+		if c.tokenCache == nil {
+			c.tokenCache = make(map[string][]int32, 512)
 		}
-		c.tokenCacheOrder = append(c.tokenCacheOrder, cacheKey)
+		if _, exists := c.tokenCache[cacheKey]; !exists {
+			for len(c.tokenCache) >= 4096 && len(c.tokenCacheOrder) > 0 {
+				evKey := c.tokenCacheOrder[0]
+				c.tokenCacheOrder = c.tokenCacheOrder[1:]
+				delete(c.tokenCache, evKey)
+			}
+			c.tokenCacheOrder = append(c.tokenCacheOrder, cacheKey)
+		}
+		stored := make([]int32, len(resp.Tokens))
+		copy(stored, resp.Tokens)
+		c.tokenCache[cacheKey] = stored
+		c.mu.Unlock()
 	}
-	stored := make([]int32, len(resp.Tokens))
-	copy(stored, resp.Tokens)
-	c.tokenCache[cacheKey] = stored
-	c.mu.Unlock()
 
 	return resp.Tokens, nil
 }
 
 // QuerySlots calls `GET /slots` for live per-slot KV occupancy and processing state.
 func (c *LlamaServerClient) QuerySlots(ctx context.Context) ([]SlotStatus, error) {
+	if c.urlErr != nil {
+		return nil, c.urlErr
+	}
 	var slots []SlotStatus
 	if err := c.getJSON(ctx, "/slots", &slots); err != nil {
 		return nil, err
@@ -260,6 +439,15 @@ func (c *LlamaServerClient) QuerySlots(ctx context.Context) ([]SlotStatus, error
 
 // SaveSlotKV triggers `POST /slots/{id}?action=save` when `--slot-save-path` is enabled on the server.
 func (c *LlamaServerClient) SaveSlotKV(ctx context.Context, slotID int, filename string) error {
+	if c.urlErr != nil {
+		return c.urlErr
+	}
+	if err := ValidateSnapshotFilename(filename); err != nil || filename == "" {
+		if err != nil {
+			return err
+		}
+		return errors.New("connector: SaveSlotKV requires non-empty snapshot filename")
+	}
 	path := fmt.Sprintf("/slots/%d?action=save", slotID)
 	err := c.postJSON(ctx, path, map[string]any{"filename": filename}, nil)
 	c.recordSlotSaveProbe(err)
@@ -268,17 +456,39 @@ func (c *LlamaServerClient) SaveSlotKV(ctx context.Context, slotID int, filename
 
 // RestoreSlotKV triggers `POST /slots/{id}?action=restore` when `--slot-save-path` is enabled on the server.
 func (c *LlamaServerClient) RestoreSlotKV(ctx context.Context, slotID int, filename string) error {
+	if c.urlErr != nil {
+		return c.urlErr
+	}
+	if err := ValidateSnapshotFilename(filename); err != nil || filename == "" {
+		if err != nil {
+			return err
+		}
+		return errors.New("connector: RestoreSlotKV requires non-empty snapshot filename")
+	}
 	path := fmt.Sprintf("/slots/%d?action=restore", slotID)
 	err := c.postJSON(ctx, path, map[string]any{"filename": filename}, nil)
 	c.recordSlotSaveProbe(err)
 	return err
 }
 
-// EraseSlotKV triggers `POST /slots/{id}?action=erase` to clear a slot's KV cache.
+// EraseSlotKV triggers `POST /slots/{id}?action=erase` to clear a slot's KV cache, falling back automatically
+// on HTTP 501 (stock `llama-server` without `--slots`) to a 1-token `n_predict=0` slot flush.
+// Note: EraseSlotKV MUST NOT mutate `slotSaveSupported`!
 func (c *LlamaServerClient) EraseSlotKV(ctx context.Context, slotID int) error {
+	if c.urlErr != nil {
+		return c.urlErr
+	}
 	path := fmt.Sprintf("/slots/%d?action=erase", slotID)
 	err := c.postJSON(ctx, path, map[string]any{}, nil)
-	c.recordSlotSaveProbe(err)
+	if err != nil && (strings.Contains(err.Error(), "status 501") || strings.Contains(err.Error(), "not_supported_error")) {
+		return c.postJSON(ctx, "/completion", map[string]any{
+			"prompt":       []int32{198},
+			"id_slot":      slotID,
+			"n_predict":    0,
+			"cache_prompt": true,
+			"stream":       false,
+		}, nil)
+	}
 	return err
 }
 
@@ -294,11 +504,22 @@ func (c *LlamaServerClient) recordSlotSaveProbe(err error) {
 	}
 }
 
-// PreWarmSlot populates KV state on an idle GPU slot using `n_predict: 0` and `cache_prompt: true`.
-func (c *LlamaServerClient) PreWarmSlot(ctx context.Context, slotID int, prompt string) (CompletionResult, error) {
+// PreWarmSlot populates KV state on an explicit idle GPU slot using `POST /completion` (`n_predict: 0`, `cache_prompt: true`)
+// in the exact same token space as `CompleteWithSlot`.
+func (c *LlamaServerClient) PreWarmSlot(ctx context.Context, slotID int, prompt string, promptTokens ...[]int32) (CompletionResult, error) {
+	if c.urlErr != nil {
+		return CompletionResult{}, c.urlErr
+	}
+	if slotID < 0 {
+		return CompletionResult{}, errors.New("connector: PreWarmSlot requires explicit non-negative slotID")
+	}
 	t0 := time.Now()
+	var promptField any = prompt
+	if len(promptTokens) > 0 && len(promptTokens[0]) > 0 {
+		promptField = promptTokens[0]
+	}
 	body := map[string]any{
-		"prompt":       prompt,
+		"prompt":       promptField,
 		"id_slot":      slotID,
 		"n_predict":    0,
 		"temperature":  0.0,
@@ -319,58 +540,59 @@ func (c *LlamaServerClient) PreWarmSlot(ctx context.Context, slotID int, prompt 
 		return CompletionResult{}, err
 	}
 	wall := float64(time.Since(t0).Microseconds()) / 1000.0
+	usedSlot := slotID
+	if resp.IdSlot >= 0 {
+		usedSlot = resp.IdSlot
+	}
 	return CompletionResult{
-		SlotID:          slotID,
+		SlotID:          usedSlot,
 		TotalPromptToks: resp.Timings.CacheN + resp.Timings.PromptN,
-		ReusedKVTooks:   resp.Timings.CacheN,
+		ReusedKVTokens:  resp.Timings.CacheN,
 		NewPrefillToks:  resp.Timings.PromptN,
 		TTFTMs:          resp.Timings.PromptMs,
 		WallMs:          wall,
 	}, nil
 }
 
-// CompleteWithSlot executes chat completion pinned to `req.SlotID` with `enable_thinking: false` and separated timings.
+// CompleteWithSlot executes slot-pinned completion in the unified `/completion` token space so `PreWarmSlot`,
+// `Tokenize`, and `CompleteWithSlot` share 100% bit-exact token IDs and causal KV prefix reuse.
 func (c *LlamaServerClient) CompleteWithSlot(ctx context.Context, req CompletionRequest) (CompletionResult, error) {
+	if c.urlErr != nil {
+		return CompletionResult{}, c.urlErr
+	}
 	t0 := time.Now()
 	maxTok := req.MaxTokens
 	if maxTok <= 0 {
 		maxTok = 160
 	}
-	var msgs []map[string]string
-	if req.System != "" {
-		msgs = append(msgs, map[string]string{"role": "system", "content": req.System})
-	}
-	msgs = append(msgs, map[string]string{"role": "user", "content": req.Prompt})
 
-	c.mu.Lock()
-	model := c.cachedModelID
-	c.mu.Unlock()
+	var promptField any
+	if len(req.PromptTokens) > 0 {
+		promptField = req.PromptTokens
+	} else {
+		// Wrap raw Prompt via cached `/apply-template` envelope if caller did not pre-tokenize.
+		env, err := c.ResolveChatEnvelope(ctx, req.System)
+		if err != nil {
+			return CompletionResult{}, err
+		}
+		promptField = env.WrapPrompt(req.Prompt)
+	}
 
 	body := map[string]any{
-		"messages":             msgs,
-		"max_tokens":           maxTok,
-		"temperature":          req.Temperature,
-		"cache_prompt":         req.CachePrompt,
-		"stream":               false,
-		"chat_template_kwargs": map[string]any{"enable_thinking": false},
-	}
-	if model != "" {
-		body["model"] = model
+		"prompt":       promptField,
+		"n_predict":    maxTok,
+		"temperature":  req.Temperature,
+		"cache_prompt": req.CachePrompt,
+		"stream":       false,
+		"stop":         DefaultStopSequences,
 	}
 	if req.SlotID >= 0 {
 		body["id_slot"] = req.SlotID
 	}
 
 	var resp struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-		Usage struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-		} `json:"usage"`
+		Content string `json:"content"`
+		IdSlot  int    `json:"id_slot"`
 		Timings struct {
 			CacheN      int     `json:"cache_n"`
 			PromptN     int     `json:"prompt_n"`
@@ -379,25 +601,14 @@ func (c *LlamaServerClient) CompleteWithSlot(ctx context.Context, req Completion
 			PredictedMs float64 `json:"predicted_ms"`
 		} `json:"timings"`
 	}
-	if err := c.postJSON(ctx, "/v1/chat/completions", body, &resp); err != nil {
+	if err := c.postJSON(ctx, "/completion", body, &resp); err != nil {
 		return CompletionResult{}, err
 	}
 	wall := float64(time.Since(t0).Microseconds()) / 1000.0
-	content := ""
-	if len(resp.Choices) > 0 {
-		content = strings.TrimSpace(resp.Choices[0].Message.Content)
-	}
 	reused := resp.Timings.CacheN
 	newPrefill := resp.Timings.PromptN
 	totalPrompt := reused + newPrefill
-	if totalPrompt == 0 && resp.Usage.PromptTokens > 0 {
-		totalPrompt = resp.Usage.PromptTokens
-		newPrefill = totalPrompt
-	}
 	decoded := resp.Timings.PredictedN
-	if decoded == 0 {
-		decoded = resp.Usage.CompletionTokens
-	}
 	tpot := 0.0
 	if decoded > 0 && resp.Timings.PredictedMs > 0 {
 		tpot = resp.Timings.PredictedMs / float64(decoded)
@@ -406,11 +617,15 @@ func (c *LlamaServerClient) CompleteWithSlot(ctx context.Context, req Completion
 	if ttft <= 0 && wall > resp.Timings.PredictedMs {
 		ttft = wall - resp.Timings.PredictedMs
 	}
+	usedSlot := req.SlotID
+	if resp.IdSlot >= 0 {
+		usedSlot = resp.IdSlot
+	}
 	return CompletionResult{
-		Content:         content,
-		SlotID:          req.SlotID,
+		Content:         strings.TrimSpace(resp.Content),
+		SlotID:          usedSlot,
 		TotalPromptToks: totalPrompt,
-		ReusedKVTooks:   reused,
+		ReusedKVTokens:  reused,
 		NewPrefillToks:  newPrefill,
 		DecodedToks:     decoded,
 		TTFTMs:          ttft,
@@ -430,7 +645,10 @@ func (c *LlamaServerClient) getJSON(ctx context.Context, path string, out any) e
 		return err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
+	if readErr != nil {
+		return readErr
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("connector: GET %s returned status %d: %s", path, resp.StatusCode, string(raw))
 	}
@@ -455,7 +673,10 @@ func (c *LlamaServerClient) postJSON(ctx context.Context, path string, payload a
 		return err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
+	if readErr != nil {
+		return readErr
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("connector: POST %s returned status %d: %s", path, resp.StatusCode, string(raw))
 	}
@@ -465,14 +686,17 @@ func (c *LlamaServerClient) postJSON(ctx context.Context, path string, payload a
 	return nil
 }
 
-// OfflineMockRuntime provides deterministic BPE-like byte/CJK tokenization and simulated multi-slot KV caching
+// OfflineMockRuntime provides deterministic chat-templated BPE-like tokenization and simulated multi-slot KV caching
 // for CI, unit tests, and fault-injection harnesses without requiring an external GPU server.
 type OfflineMockRuntime struct {
 	mu                sync.Mutex
 	NumSlots          int
+	ModelID           string
+	KVQuantization    string
 	SlotSaveSupported bool
 	ActiveDecodeSlots int
 	FailNextRestore   bool
+	TokenizeCalls     int
 	SlotTokens        map[int][]int32
 	SavedSnapshots    map[string][]int32
 }
@@ -484,6 +708,8 @@ func NewOfflineMockRuntime(numSlots int, slotSaveSupported bool) *OfflineMockRun
 	}
 	return &OfflineMockRuntime{
 		NumSlots:          numSlots,
+		ModelID:           "mock-bpe-q8kv",
+		KVQuantization:    "q8_0",
 		SlotSaveSupported: slotSaveSupported,
 		SlotTokens:        make(map[int][]int32),
 		SavedSnapshots:    make(map[string][]int32),
@@ -493,9 +719,18 @@ func NewOfflineMockRuntime(numSlots int, slotSaveSupported bool) *OfflineMockRun
 func (m *OfflineMockRuntime) ProbeCapabilities(_ context.Context) (RuntimeCapabilities, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	kvq := m.KVQuantization
+	if kvq == "" {
+		kvq = "q8_0"
+	}
+	mID := m.ModelID
+	if mID == "" {
+		mID = "mock-bpe-q8kv"
+	}
 	return RuntimeCapabilities{
 		Endpoint:          "offline://mock-runtime",
-		ModelID:           "mock-bpe-q8kv",
+		ModelID:           mID,
+		KVQuantization:    kvq,
 		TotalSlots:        m.NumSlots,
 		ContextLength:     49152,
 		ActiveDecodeSlots: m.ActiveDecodeSlots,
@@ -503,9 +738,31 @@ func (m *OfflineMockRuntime) ProbeCapabilities(_ context.Context) (RuntimeCapabi
 	}, nil
 }
 
+// ResolveChatEnvelope wraps prompts in a realistic ChatML envelope so unit tests exercise the exact same
+// chat-templated token space as live `llama-server /apply-template`.
+func (m *OfflineMockRuntime) ResolveChatEnvelope(_ context.Context, systemPrompt string) (ChatEnvelope, error) {
+	var head string
+	if strings.TrimSpace(systemPrompt) != "" {
+		head = "<|im_start|>system\n" + systemPrompt + "<|im_end|>\n<|im_start|>user\n"
+	} else {
+		head = "<|im_start|>user\n"
+	}
+	tail := "<|im_end|>\n<|im_start|>assistant\n"
+	sum := sha256.Sum256([]byte(head + "\x00" + tail))
+	return ChatEnvelope{
+		Head:           head,
+		Tail:           tail,
+		TemplateDigest: hex.EncodeToString(sum[:12]),
+	}, nil
+}
+
 // Tokenize implements a realistic deterministic BPE-like merger that intentionally merges adjacent CJK/punctuation
-// boundary pairs so BPE boundary-shift tests exercise real whole-string vs split-zone divergence!
+// boundary pairs so BPE boundary-shift tests exercise real whole-string vs split-zone divergence.
 func (m *OfflineMockRuntime) Tokenize(_ context.Context, text string, addSpecial bool) ([]int32, error) {
+	m.mu.Lock()
+	m.TokenizeCalls++
+	m.mu.Unlock()
+
 	var out []int32
 	if addSpecial {
 		out = append(out, 1) // BOS
@@ -513,8 +770,6 @@ func (m *OfflineMockRuntime) Tokenize(_ context.Context, text string, addSpecial
 	runes := []rune(text)
 	i := 0
 	for i < len(runes) {
-		// Merge common 2..4-char ASCII or CJK+delimiter pairs into a single merged BPE token ID,
-		// reproducing real subword boundary merges across concatenated zones.
 		if i+1 < len(runes) && canBPEMergePair(runes[i], runes[i+1]) {
 			h := uint32(2166136261)
 			end := i + 2
@@ -543,7 +798,6 @@ func canBPEMergePair(a, b rune) bool {
 	if isASCIIWord(a) && isASCIIWord(b) {
 		return true
 	}
-	// Boundary merge case: trailing space/colon/newline followed by word/CJK rune merges in BPE vocabularies (e.g. " X" or ":\n").
 	if (a == ' ' || a == ':' || a == '|') && (isASCIIWord(b) || utf8.RuneLen(b) >= 3) {
 		return true
 	}
@@ -568,8 +822,17 @@ func (m *OfflineMockRuntime) QuerySlots(_ context.Context) ([]SlotStatus, error)
 }
 
 func (m *OfflineMockRuntime) SaveSlotKV(_ context.Context, slotID int, filename string) error {
+	if err := ValidateSnapshotFilename(filename); err != nil || filename == "" {
+		if err != nil {
+			return err
+		}
+		return errors.New("connector: empty snapshot filename")
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if slotID < 0 || slotID >= m.NumSlots {
+		return fmt.Errorf("connector: invalid slotID %d", slotID)
+	}
 	if !m.SlotSaveSupported {
 		return errors.New("connector: POST /slots returned status 501: not_supported_error")
 	}
@@ -579,8 +842,17 @@ func (m *OfflineMockRuntime) SaveSlotKV(_ context.Context, slotID int, filename 
 }
 
 func (m *OfflineMockRuntime) RestoreSlotKV(_ context.Context, slotID int, filename string) error {
+	if err := ValidateSnapshotFilename(filename); err != nil || filename == "" {
+		if err != nil {
+			return err
+		}
+		return errors.New("connector: empty snapshot filename")
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if slotID < 0 || slotID >= m.NumSlots {
+		return fmt.Errorf("connector: invalid slotID %d", slotID)
+	}
 	if !m.SlotSaveSupported {
 		return errors.New("connector: POST /slots returned status 501: not_supported_error")
 	}
@@ -599,22 +871,31 @@ func (m *OfflineMockRuntime) RestoreSlotKV(_ context.Context, slotID int, filena
 func (m *OfflineMockRuntime) EraseSlotKV(_ context.Context, slotID int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.SlotSaveSupported {
-		return errors.New("connector: POST /slots returned status 501: not_supported_error")
+	if slotID < 0 || slotID >= m.NumSlots {
+		return fmt.Errorf("connector: invalid slotID %d", slotID)
 	}
 	delete(m.SlotTokens, slotID)
 	return nil
 }
 
-func (m *OfflineMockRuntime) PreWarmSlot(ctx context.Context, slotID int, prompt string) (CompletionResult, error) {
-	toks, err := m.Tokenize(ctx, prompt, true)
-	if err != nil {
-		return CompletionResult{}, err
+func (m *OfflineMockRuntime) PreWarmSlot(ctx context.Context, slotID int, prompt string, promptTokens ...[]int32) (CompletionResult, error) {
+	if slotID < 0 {
+		return CompletionResult{}, errors.New("connector: PreWarmSlot requires explicit non-negative slotID")
+	}
+	var toks []int32
+	if len(promptTokens) > 0 && len(promptTokens[0]) > 0 {
+		toks = append([]int32(nil), promptTokens[0]...)
+	} else {
+		var err error
+		toks, err = m.Tokenize(ctx, prompt, true)
+		if err != nil {
+			return CompletionResult{}, err
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if slotID < 0 || slotID >= m.NumSlots {
-		slotID = 0
+	if slotID >= m.NumSlots {
+		return CompletionResult{}, fmt.Errorf("connector: slotID %d out of range [0..%d)", slotID, m.NumSlots)
 	}
 	prev := m.SlotTokens[slotID]
 	lcp := lcpTokens(prev, toks)
@@ -623,7 +904,7 @@ func (m *OfflineMockRuntime) PreWarmSlot(ctx context.Context, slotID int, prompt
 	return CompletionResult{
 		SlotID:          slotID,
 		TotalPromptToks: len(toks),
-		ReusedKVTooks:   lcp,
+		ReusedKVTokens:  lcp,
 		NewPrefillToks:  newTok,
 		TTFTMs:          0.35 * float64(newTok),
 		WallMs:          0.35 * float64(newTok),
@@ -631,19 +912,31 @@ func (m *OfflineMockRuntime) PreWarmSlot(ctx context.Context, slotID int, prompt
 }
 
 func (m *OfflineMockRuntime) CompleteWithSlot(ctx context.Context, req CompletionRequest) (CompletionResult, error) {
-	full := req.Prompt
-	if req.System != "" {
-		full = req.System + "\n" + req.Prompt
-	}
-	toks, err := m.Tokenize(ctx, full, true)
-	if err != nil {
-		return CompletionResult{}, err
+	var toks []int32
+	if len(req.PromptTokens) > 0 {
+		toks = append([]int32(nil), req.PromptTokens...)
+	} else {
+		env, _ := m.ResolveChatEnvelope(ctx, req.System)
+		var err error
+		toks, err = m.Tokenize(ctx, env.WrapPrompt(req.Prompt), true)
+		if err != nil {
+			return CompletionResult{}, err
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	slotID := req.SlotID
 	if slotID < 0 || slotID >= m.NumSlots {
-		slotID = 0
+		// Pick highest-LCP slot just like llama-server's similarity scheduler.
+		bestSlot := 0
+		bestLCP := -1
+		for i := 0; i < m.NumSlots; i++ {
+			if l := lcpTokens(m.SlotTokens[i], toks); l > bestLCP {
+				bestLCP = l
+				bestSlot = i
+			}
+		}
+		slotID = bestSlot
 	}
 	lcp := 0
 	if req.CachePrompt {
@@ -661,7 +954,7 @@ func (m *OfflineMockRuntime) CompleteWithSlot(ctx context.Context, req Completio
 		Content:         "OK",
 		SlotID:          slotID,
 		TotalPromptToks: len(toks),
-		ReusedKVTooks:   lcp,
+		ReusedKVTokens:  lcp,
 		NewPrefillToks:  newTok,
 		DecodedToks:     decTok,
 		TTFTMs:          ttft,

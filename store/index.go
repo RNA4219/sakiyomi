@@ -3,24 +3,104 @@ package store
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"math"
 	"math/bits"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
 
 const (
-	idxMagic          = "SKIDX001"
+	idxMagicV1        = "SKIDX001"
+	idxMagicV2        = "SKIDX002"
 	bmwBlockSize      = 128
 	minFuseVocabTerms = 256
 )
 
-// TokenizeBilingualCode splits English/ASCII identifiers (camelCase, snake_case, SKUs, numbers)
-// and Japanese/CJK scripts (character bigrams + script runs) without external NLP dependencies.
+type indexManifest struct {
+	Generation uint64 `json:"generation"`
+	Filename   string `json:"filename"`
+}
+
+// WriteGenerationalIndex writes `index.skidx` atomically when unmapped, and falls back seamlessly to an immutable
+// generation-numbered mmap segment (`index.<gen>.skidx` + `index.meta.json`) when an active Windows `mmap` reader
+// (`sakiyomi rpc`) holds `index.skidx` open (`ERROR_USER_MAPPED_FILE` immunity without breaking single-file `index.skidx` workflows).
+func WriteGenerationalIndex(workdir string, ledger *MemoryLedger) (string, error) {
+	metaPath := filepath.Join(workdir, "index.meta.json")
+	var meta indexManifest
+	if raw, err := os.ReadFile(metaPath); err == nil {
+		_ = json.Unmarshal(raw, &meta)
+	}
+	meta.Generation++
+
+	primaryPath := filepath.Join(workdir, "index.skidx")
+	if err := BuildIndexFile(primaryPath, ledger); err == nil {
+		meta.Filename = "index.skidx"
+		if mb, mErr := json.Marshal(meta); mErr == nil {
+			_ = AtomicWriteFile(metaPath, mb, 0o644)
+		}
+		// Clean up any older fallback generation files that are no longer mapped.
+		if entries, dErr := os.ReadDir(workdir); dErr == nil {
+			for _, de := range entries {
+				name := de.Name()
+				if strings.HasPrefix(name, "index.") && strings.HasSuffix(name, ".skidx") && name != "index.skidx" {
+					_ = os.Remove(filepath.Join(workdir, name))
+				}
+			}
+		}
+		return primaryPath, nil
+	}
+
+	// Primary `index.skidx` is actively memory-mapped on Windows: write a fresh generation file instead!
+	genName := fmt.Sprintf("index.%06d.skidx", meta.Generation)
+	genPath := filepath.Join(workdir, genName)
+	if err := BuildIndexFile(genPath, ledger); err != nil {
+		return "", err
+	}
+	meta.Filename = genName
+	mb, err := json.Marshal(meta)
+	if err != nil {
+		return "", err
+	}
+	if err := AtomicWriteFile(metaPath, mb, 0o644); err != nil {
+		return "", err
+	}
+	if entries, dErr := os.ReadDir(workdir); dErr == nil {
+		for _, de := range entries {
+			name := de.Name()
+			if strings.HasPrefix(name, "index.") && strings.HasSuffix(name, ".skidx") && name != genName && name != "index.skidx" {
+				_ = os.Remove(filepath.Join(workdir, name))
+			}
+		}
+	}
+	return genPath, nil
+}
+
+// ResolveActiveIndexPath locates the newest generational `.skidx` segment (falling back to `index.skidx`).
+func ResolveActiveIndexPath(workdir string) string {
+	metaPath := filepath.Join(workdir, "index.meta.json")
+	if raw, err := os.ReadFile(metaPath); err == nil {
+		var meta indexManifest
+		if json.Unmarshal(raw, &meta) == nil && meta.Filename != "" && !strings.ContainsAny(meta.Filename, `/\:`) {
+			cand := filepath.Join(workdir, meta.Filename)
+			if _, stErr := os.Stat(cand); stErr == nil {
+				return cand
+			}
+		}
+	}
+	return filepath.Join(workdir, "index.skidx")
+}
+
+// TokenizeBilingualCode splits English/ASCII identifiers (camelCase, snake_case, SKUs, numbers including 1-char suffixes)
+// and Japanese/CJK scripts (character bigrams + script runs, splitting on `・`) without external NLP dependencies.
 func TokenizeBilingualCode(text string) []string {
 	if text == "" {
 		return nil
@@ -36,24 +116,27 @@ func TokenizeBilingualCode(text string) []string {
 		raw := string(asciiBuf)
 		lower := strings.ToLower(raw)
 		out = append(out, lower)
-		// Split camelCase and letter<->digit transitions for code & model SKU precision.
 		start := 0
+		var segments []string
 		for i := 1; i < len(asciiBuf); i++ {
 			prev, cur := asciiBuf[i-1], asciiBuf[i]
 			camel := unicode.IsLower(prev) && unicode.IsUpper(cur)
 			numSplit := (unicode.IsLetter(prev) && unicode.IsDigit(cur)) || (unicode.IsDigit(prev) && unicode.IsLetter(cur))
 			if camel || numSplit {
-				part := strings.ToLower(string(asciiBuf[start:i]))
-				if len(part) >= 2 {
-					out = append(out, part)
-				}
+				segments = append(segments, strings.ToLower(string(asciiBuf[start:i])))
 				start = i
 			}
 		}
 		if start > 0 {
-			part := strings.ToLower(string(asciiBuf[start:]))
-			if len(part) >= 2 {
-				out = append(out, part)
+			segments = append(segments, strings.ToLower(string(asciiBuf[start:])))
+			for idx, seg := range segments {
+				if len(seg) >= 1 {
+					out = append(out, seg)
+				}
+				// Also emit adjacent letter+digit SKU pairs such as "v1", "q8", "4o", "l0", "b512"
+				if idx+1 < len(segments) && len(seg) <= 2 && len(segments[idx+1]) <= 4 {
+					out = append(out, seg+segments[idx+1])
+				}
 			}
 		}
 		asciiBuf = asciiBuf[:0]
@@ -95,13 +178,17 @@ func TokenizeBilingualCode(text string) []string {
 }
 
 func isCJKRune(r rune) bool {
-	return (r >= 0x3040 && r <= 0x30FF) || // Hiragana & Katakana
+	if r == 0x30FB { // Katakana middle dot '・' acts as a token delimiter
+		return false
+	}
+	return r == 0x3005 || // Ideographic iteration mark '々'
+		(r >= 0x3040 && r <= 0x30FF) || // Hiragana & Katakana
 		(r >= 0x4E00 && r <= 0x9FFF) || // CJK Unified Ideographs
 		(r >= 0x3400 && r <= 0x4DBF) ||
 		(r >= 0xAC00 && r <= 0xD7AF)
 }
 
-// EliasFanoList encodes a strictly/weakly increasing uint32 docID sequence in <= log2(U/n)+2 bits/elem.
+// EliasFanoList encodes a monotone non-decreasing uint32 docID sequence in <= log2(U/n)+2 bits/elem.
 type EliasFanoList struct {
 	Count    int
 	Universe uint32
@@ -296,7 +383,7 @@ func BuildBinaryFuse8(keys []string) BinaryFuse8 {
 
 // MayContain returns false when term is guaranteed absent (0% false negatives) and true when dictionary check is needed.
 func (bf BinaryFuse8) MayContain(term string) bool {
-	if len(bf.Fingerprints) == 0 || bf.SegmentCount < 3 {
+	if len(bf.Fingerprints) == 0 || bf.SegmentCount < 3 || bf.SegmentLen == 0 {
 		return true
 	}
 	hk := mixHash64(term, bf.Seed)
@@ -306,6 +393,9 @@ func (bf BinaryFuse8) MayContain(term string) bool {
 	}
 	segCountLen := (bf.SegmentCount - 2) * bf.SegmentLen
 	h0, h1, h2 := fuseLocations(hk, bf.SegmentLen, bf.SegmentLenMask, segCountLen)
+	if int(h0) >= len(bf.Fingerprints) || int(h1) >= len(bf.Fingerprints) || int(h2) >= len(bf.Fingerprints) {
+		return true
+	}
 	return (bf.Fingerprints[h0] ^ bf.Fingerprints[h1] ^ bf.Fingerprints[h2]) == fval
 }
 
@@ -327,7 +417,7 @@ func mixHash64(s string, seed uint64) uint64 {
 func fuseLocations(hash uint64, segLen, segMask, segCountLen uint32) (uint32, uint32, uint32) {
 	hi, _ := bits.Mul64(hash, uint64(segCountLen))
 	h0 := uint32(hi)
-	h0Seg := h0 - (h0 & segMask)
+	h0Seg := h0 &^ segMask
 	h1 := h0Seg + segLen + uint32((hash>>18)&uint64(segMask))
 	h2 := h0Seg + 2*segLen + uint32((hash>>36)&uint64(segMask))
 	return h0, h1, h2
@@ -343,10 +433,15 @@ type SearchHit struct {
 	CombinedScore  float64 `json:"combined_score"`
 }
 
-// MmapIndex reads inverted postings, BinaryFuse8 filter, and doc lengths directly from a zero-copy OS mmap view.
+// MmapIndex reads inverted postings, BinaryFuse8 filter, and doc lengths directly from a zero-copy OS mmap view
+// with RWMutex-guarded unmapping so concurrent Close() and SearchBM25F() can NEVER trigger a SIGSEGV.
 type MmapIndex struct {
+	mu             sync.RWMutex
+	closed         bool
 	mf             *MappedFile
 	buf            []byte
+	hasLedgerHash  bool
+	ledgerDigest   [16]byte
 	numDocs        int
 	avgWeightedLen float64
 	docLengths     []uint32
@@ -355,19 +450,34 @@ type MmapIndex struct {
 	termTableOff   int
 }
 
-// BuildIndexFile serializes a zero-copy mmap segment (`SKIDX001`) from a MemoryLedger.
+// MatchesLedger returns true when the memory-mapped index matches ledger's exact record count and revision digest chain.
+func (idx *MmapIndex) MatchesLedger(ledger *MemoryLedger) bool {
+	if idx == nil || ledger == nil {
+		return false
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if idx.closed || idx.numDocs != len(ledger.Records) {
+		return false
+	}
+	if idx.hasLedgerHash {
+		return idx.ledgerDigest == ledger.ContentDigest()
+	}
+	return true
+}
+
+// BuildIndexFile serializes a zero-copy mmap segment (`SKIDX002`) from a MemoryLedger.
 func BuildIndexFile(path string, ledger *MemoryLedger) error {
 	numDocs := len(ledger.Records)
 	docLens := make([]uint32, numDocs)
 	type postEntry struct {
 		docID    uint32
-		pseudoTF uint32 // scaled by 10x for BM25F field weights
+		pseudoTF uint32
 	}
 	postings := make(map[string][]postEntry)
 	var totalLen uint64
 
-	// BM25F field weights: Entity=25 (2.5x), Attribute=18 (1.8x), Value=16 (1.6x), Body=10 (1.0x).
-	addField := func(docID uint32, text string, weight uint32, tfMap map[string]uint32) uint32 {
+	addField := func(text string, weight uint32, tfMap map[string]uint32) uint32 {
 		toks := TokenizeBilingualCode(text)
 		for _, t := range toks {
 			tfMap[t] += weight
@@ -378,10 +488,10 @@ func BuildIndexFile(path string, ledger *MemoryLedger) error {
 	for i, rec := range ledger.Records {
 		tfMap := make(map[string]uint32)
 		var dLen uint32
-		dLen += addField(uint32(i), rec.Entity, 25, tfMap)
-		dLen += addField(uint32(i), rec.Attribute, 18, tfMap)
-		dLen += addField(uint32(i), rec.Value+" "+rec.Unit, 16, tfMap)
-		dLen += addField(uint32(i), rec.Body+" "+rec.FactID, 10, tfMap)
+		dLen += addField(rec.Entity, 25, tfMap)
+		dLen += addField(rec.Attribute, 18, tfMap)
+		dLen += addField(rec.Value+" "+rec.Unit, 16, tfMap)
+		dLen += addField(rec.Body+" "+rec.FactID, 10, tfMap)
 		if dLen == 0 {
 			dLen = 10
 		}
@@ -444,7 +554,6 @@ func BuildIndexFile(path string, ledger *MemoryLedger) error {
 		pBuf.Write(hbLen[:])
 		pBuf.Write(ef.HighBits)
 
-		// Write raw statistics-independent 128-doc block extrema (maxPseudoTF, minDocLen, lastDocID).
 		var blkCnt [4]byte
 		binary.LittleEndian.PutUint32(blkCnt[:], uint32(numBlocks))
 		pBuf.Write(blkCnt[:])
@@ -472,13 +581,15 @@ func BuildIndexFile(path string, ledger *MemoryLedger) error {
 			pBuf.Write(bRec[:])
 		}
 
-		// Write exact pseudo-TF array (uint32 LE) for lossless BM25F evaluation.
 		for _, v := range tfs {
 			var tb [4]byte
 			binary.LittleEndian.PutUint32(tb[:], v)
 			pBuf.Write(tb[:])
 		}
 
+		if uint64(dataBlob.Len())+uint64(pBuf.Len()) > math.MaxUint32 {
+			return errors.New("store: postings dataBlob exceeds uint32 segment limit")
+		}
 		off := uint32(dataBlob.Len())
 		pBytes := pBuf.Bytes()
 		dataBlob.Write(pBytes)
@@ -490,10 +601,12 @@ func BuildIndexFile(path string, ledger *MemoryLedger) error {
 		}
 	}
 
-	// Build fixed-stride binary-searchable term directory + string pool.
 	var strPool bytes.Buffer
 	var dirBuf bytes.Buffer
 	for _, m := range metas {
+		if uint64(strPool.Len())+uint64(len(m.term)) > math.MaxUint32 {
+			return errors.New("store: term string pool exceeds uint32 segment limit")
+		}
 		sOff := uint32(strPool.Len())
 		strPool.WriteString(m.term)
 		var entry [20]byte
@@ -506,7 +619,10 @@ func BuildIndexFile(path string, ledger *MemoryLedger) error {
 	}
 
 	var out bytes.Buffer
-	out.WriteString(idxMagic)
+	out.WriteString(idxMagicV2)
+	ld := ledger.ContentDigest()
+	out.Write(ld[:])
+
 	var topHdr [20]byte
 	binary.LittleEndian.PutUint32(topHdr[0:4], uint32(numDocs))
 	binary.LittleEndian.PutUint64(topHdr[4:12], math.Float64bits(avgLen))
@@ -514,14 +630,12 @@ func BuildIndexFile(path string, ledger *MemoryLedger) error {
 	binary.LittleEndian.PutUint32(topHdr[16:20], uint32(len(bf.Fingerprints)))
 	out.Write(topHdr[:])
 
-	// DocLengths section
 	for _, dl := range docLens {
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], dl)
 		out.Write(b[:])
 	}
 
-	// BinaryFuse8 section
 	if len(bf.Fingerprints) > 0 {
 		var fHdr [20]byte
 		binary.LittleEndian.PutUint64(fHdr[0:8], bf.Seed)
@@ -532,7 +646,6 @@ func BuildIndexFile(path string, ledger *MemoryLedger) error {
 		out.Write(bf.Fingerprints)
 	}
 
-	// Section sizes + Term Directory + String Pool + Postings Blob + CRC32 trailer
 	var secSizes [8]byte
 	binary.LittleEndian.PutUint32(secSizes[0:4], uint32(strPool.Len()))
 	binary.LittleEndian.PutUint32(secSizes[4:8], uint32(dataBlob.Len()))
@@ -551,7 +664,7 @@ func BuildIndexFile(path string, ledger *MemoryLedger) error {
 	return AtomicWriteFile(path, finalBytes, 0o644)
 }
 
-// OpenMmapIndex opens and validates a zero-copy memory-mapped `SKIDX001` segment with full section bounds checks.
+// OpenMmapIndex opens and validates a zero-copy memory-mapped `SKIDX001`/`SKIDX002` segment with strict bounds checks.
 func OpenMmapIndex(path string) (*MmapIndex, error) {
 	mf, err := OpenMmap(path)
 	if err != nil {
@@ -563,10 +676,24 @@ func OpenMmapIndex(path string) (*MmapIndex, error) {
 		_ = mf.Close()
 		return nil, errors.New("store: truncated .skidx mmap file")
 	}
-	if string(raw[:8]) != idxMagic {
+	magic := string(raw[:8])
+	hasLedgerHash := false
+	hdrStart := 8
+	switch magic {
+	case idxMagicV1:
+		hdrStart = 8
+	case idxMagicV2:
+		hasLedgerHash = true
+		hdrStart = 24
+	default:
 		_ = mf.Close()
 		return nil, errors.New("store: invalid .skidx magic header")
 	}
+	if len(raw) < hdrStart+20+8+trailerLen {
+		_ = mf.Close()
+		return nil, errors.New("store: truncated .skidx v2 header")
+	}
+
 	bodyLimit := len(raw) - trailerLen
 	crcGot := crc32.ChecksumIEEE(raw[:bodyLimit])
 	crcExp := binary.LittleEndian.Uint32(raw[bodyLimit:])
@@ -575,12 +702,17 @@ func OpenMmapIndex(path string) (*MmapIndex, error) {
 		return nil, errors.New("store: .skidx CRC32 integrity mismatch")
 	}
 
-	numDocsU64 := uint64(binary.LittleEndian.Uint32(raw[8:12]))
-	avgLen := math.Float64frombits(binary.LittleEndian.Uint64(raw[12:20]))
-	termCountU64 := uint64(binary.LittleEndian.Uint32(raw[20:24]))
-	fpLenU64 := uint64(binary.LittleEndian.Uint32(raw[24:28]))
+	var lDigest [16]byte
+	if hasLedgerHash {
+		copy(lDigest[:], raw[8:24])
+	}
 
-	posU64 := uint64(28)
+	numDocsU64 := uint64(binary.LittleEndian.Uint32(raw[hdrStart : hdrStart+4]))
+	avgLen := math.Float64frombits(binary.LittleEndian.Uint64(raw[hdrStart+4 : hdrStart+12]))
+	termCountU64 := uint64(binary.LittleEndian.Uint32(raw[hdrStart+12 : hdrStart+16]))
+	fpLenU64 := uint64(binary.LittleEndian.Uint32(raw[hdrStart+16 : hdrStart+20]))
+
+	posU64 := uint64(hdrStart + 20)
 	if posU64+numDocsU64*4 > uint64(bodyLimit) {
 		_ = mf.Close()
 		return nil, errors.New("store: corrupt .skidx docLengths section bounds")
@@ -604,9 +736,11 @@ func OpenMmapIndex(path string) (*MmapIndex, error) {
 		bf.SegmentLen = binary.LittleEndian.Uint32(raw[pos+8 : pos+12])
 		bf.SegmentLenMask = binary.LittleEndian.Uint32(raw[pos+12 : pos+16])
 		bf.SegmentCount = binary.LittleEndian.Uint32(raw[pos+16 : pos+20])
-		if bf.SegmentLen == 0 || bf.SegmentCount < 3 || uint64(bf.SegmentLen)*uint64(bf.SegmentCount) > uint64(fpLen) {
+		isPow2 := bf.SegmentLen >= 16 && (bf.SegmentLen&(bf.SegmentLen-1)) == 0
+		if !isPow2 || bf.SegmentLenMask != bf.SegmentLen-1 || bf.SegmentCount < 3 ||
+			uint64(bf.SegmentLen)*uint64(bf.SegmentCount) != uint64(fpLen) {
 			_ = mf.Close()
-			return nil, errors.New("store: corrupt .skidx BinaryFuse8 geometry")
+			return nil, errors.New("store: corrupt .skidx BinaryFuse8 power-of-two geometry")
 		}
 		pos += 20
 		bf.Fingerprints = raw[pos : pos+fpLen]
@@ -627,6 +761,8 @@ func OpenMmapIndex(path string) (*MmapIndex, error) {
 	return &MmapIndex{
 		mf:             mf,
 		buf:            raw[:bodyLimit],
+		hasLedgerHash:  hasLedgerHash,
+		ledgerDigest:   lDigest,
 		numDocs:        numDocs,
 		avgWeightedLen: avgLen,
 		docLengths:     docLens,
@@ -636,12 +772,25 @@ func OpenMmapIndex(path string) (*MmapIndex, error) {
 	}, nil
 }
 
-// Close releases the underlying OS virtual memory mapping.
+// Close waits for in-flight readers, zeroes all mmap-backed slice references, and releases the OS mapping.
 func (idx *MmapIndex) Close() error {
-	if idx == nil || idx.mf == nil {
+	if idx == nil {
 		return nil
 	}
-	return idx.mf.Close()
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.closed {
+		return nil
+	}
+	idx.closed = true
+	idx.buf = nil
+	idx.filter = BinaryFuse8{}
+	if idx.mf == nil {
+		return nil
+	}
+	err := idx.mf.Close()
+	idx.mf = nil
+	return err
 }
 
 type termCursor struct {
@@ -661,10 +810,22 @@ func (c *termCursor) curDoc() uint32 {
 	return c.docIDs[c.pos]
 }
 
+// advanceTo uses binary search over the remaining sorted posting slice (`O(log N)` gallop/skip).
 func (c *termCursor) advanceTo(target uint32) {
-	for c.pos < len(c.docIDs) && c.docIDs[c.pos] < target {
-		c.pos++
+	rem := len(c.docIDs) - c.pos
+	if rem <= 0 || c.docIDs[c.pos] >= target {
+		return
 	}
+	if rem <= 8 {
+		for c.pos < len(c.docIDs) && c.docIDs[c.pos] < target {
+			c.pos++
+		}
+		return
+	}
+	off := sort.Search(rem, func(i int) bool {
+		return c.docIDs[c.pos+i] >= target
+	})
+	c.pos += off
 }
 
 func (c *termCursor) curBlockUpper() (upper float64, blockEnd uint32) {
@@ -675,7 +836,7 @@ func (c *termCursor) curBlockUpper() (upper float64, blockEnd uint32) {
 	return c.blockUpper[bIdx], c.blockLast[bIdx]
 }
 
-func (idx *MmapIndex) lookupTermZeroCopy(term string) (df uint32, pSlice []byte, found bool) {
+func (idx *MmapIndex) lookupTermZeroCopyLocked(term string) (df uint32, pSlice []byte, found bool) {
 	if !idx.filter.MayContain(term) {
 		return 0, nil, false
 	}
@@ -724,7 +885,7 @@ func (idx *MmapIndex) lookupTermZeroCopy(term string) (df uint32, pSlice []byte,
 }
 
 // SearchBM25F executes Tie-Safe Block-Max WAND over the zero-copy mmap index with pre-ranking visibility
-// and optional live KV-cache residency bonus (never overriding visibility or returning invisible facts).
+// and live KV-cache residency bonus (`0` top-k discrepancy vs exhaustive brute-force evaluation).
 func (idx *MmapIndex) SearchBM25F(
 	query string,
 	ledger *MemoryLedger,
@@ -734,9 +895,15 @@ func (idx *MmapIndex) SearchBM25F(
 	allowedScopes map[string]bool,
 	residencyBonusByDigest map[string]float64,
 ) []SearchHit {
-	if topK <= 0 || idx.numDocs == 0 || ledger == nil {
+	if idx == nil || topK <= 0 || ledger == nil {
 		return nil
 	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if idx.closed || idx.numDocs == 0 || len(idx.buf) == 0 {
+		return nil
+	}
+
 	qTermsRaw := TokenizeBilingualCode(query)
 	if len(qTermsRaw) == 0 && utf8.RuneCountInString(query) > 0 {
 		qTermsRaw = []string{strings.ToLower(strings.TrimSpace(query))}
@@ -750,8 +917,8 @@ func (idx *MmapIndex) SearchBM25F(
 		qFreq[qt]++
 	}
 
-	// Pre-compute visible bitmap & active-snapshot document count for exact BM25+ IDF.
 	visible := make([]bool, idx.numDocs)
+	docBonus := make([]float64, idx.numDocs)
 	visCount := 0
 	var visLenSum float64
 	maxResBonus := 0.0
@@ -761,8 +928,11 @@ func (idx *MmapIndex) SearchBM25F(
 			visCount++
 			visLenSum += float64(idx.docLengths[i])
 			if residencyBonusByDigest != nil {
-				if b := residencyBonusByDigest[ledger.Records[i].RevisionDigest]; b > maxResBonus {
-					maxResBonus = b
+				if b := residencyBonusByDigest[ledger.Records[i].RevisionDigest]; b > 0 {
+					docBonus[i] = b
+					if b > maxResBonus {
+						maxResBonus = b
+					}
 				}
 			}
 		}
@@ -789,7 +959,7 @@ func (idx *MmapIndex) SearchBM25F(
 
 	var cursors []*termCursor
 	for _, qt := range uniqTerms {
-		_, pBytes, ok := idx.lookupTermZeroCopy(qt)
+		_, pBytes, ok := idx.lookupTermZeroCopyLocked(qt)
 		if !ok || len(pBytes) < 18 {
 			continue
 		}
@@ -850,7 +1020,7 @@ func (idx *MmapIndex) SearchBM25F(
 				break
 			}
 			tfs[j] = binary.LittleEndian.Uint32(pBytes[p+j*4 : p+(j+1)*4])
-			if int(docIDs[j]) < len(visible) && visible[docIDs[j]] {
+			if visible[docIDs[j]] {
 				visDF++
 			}
 		}
@@ -901,8 +1071,6 @@ func (idx *MmapIndex) SearchBM25F(
 		}
 	}
 
-	// Tie-Safe Block-Max WAND loop: prunes ONLY on strict `< threshold - 1e-12` (including maxResBonus ceiling)
-	// so ties and residency bonuses never drop a true top-k document.
 	for {
 		sort.Slice(cursors, func(i, j int) bool {
 			return cursors[i].curDoc() < cursors[j].curDoc()
@@ -911,6 +1079,7 @@ func (idx *MmapIndex) SearchBM25F(
 			break
 		}
 
+		margin := 1e-11 * math.Max(1.0, threshold)
 		cumUpper := maxResBonus
 		pivotIdx := -1
 		for i, c := range cursors {
@@ -918,7 +1087,7 @@ func (idx *MmapIndex) SearchBM25F(
 				break
 			}
 			cumUpper += c.maxUpper
-			if len(heap) < topK || cumUpper+1e-9 >= threshold {
+			if len(heap) < topK || cumUpper+margin >= threshold {
 				pivotIdx = i
 				break
 			}
@@ -932,20 +1101,30 @@ func (idx *MmapIndex) SearchBM25F(
 		}
 
 		if cursors[0].curDoc() == pivotDoc {
-			// Check block-max upper bound at pivotDoc before full scoring.
+			// Tight Block-Max check across ALL cursors up to pivotIdx (enabling safe jump past minBlockEnd!).
 			blkSum := maxResBonus
 			minBlockEnd := ^uint32(0)
-			for i := 0; i < len(cursors) && cursors[i].curDoc() == pivotDoc; i++ {
+			for i := 0; i <= pivotIdx && i < len(cursors); i++ {
 				bu, be := cursors[i].curBlockUpper()
 				blkSum += bu
 				if be < minBlockEnd {
 					minBlockEnd = be
 				}
 			}
-			if len(heap) == topK && blkSum+1e-9 < threshold {
+			if pivotIdx+1 < len(cursors) && cursors[pivotIdx+1].curDoc() <= minBlockEnd {
+				if cursors[pivotIdx+1].curDoc() > 0 && cursors[pivotIdx+1].curDoc()-1 < minBlockEnd {
+					minBlockEnd = cursors[pivotIdx+1].curDoc() - 1
+				}
+			}
+			if len(heap) == topK && blkSum+margin < threshold {
 				nextTarget := pivotDoc + 1
-				for i := 0; i < len(cursors) && cursors[i].curDoc() == pivotDoc; i++ {
-					cursors[i].advanceTo(nextTarget)
+				if minBlockEnd != ^uint32(0) && minBlockEnd+1 > nextTarget {
+					nextTarget = minBlockEnd + 1
+				}
+				for i := 0; i <= pivotIdx && i < len(cursors); i++ {
+					if cursors[i].curDoc() < nextTarget {
+						cursors[i].advanceTo(nextTarget)
+					}
 				}
 				continue
 			}
@@ -958,12 +1137,9 @@ func (idx *MmapIndex) SearchBM25F(
 					lex += bm25TermScore(cursors[i].idf, tf, dl)
 				}
 				rec := ledger.Records[pivotDoc]
-				bonus := 0.0
-				if residencyBonusByDigest != nil {
-					bonus = residencyBonusByDigest[rec.RevisionDigest]
-				}
+				bonus := docBonus[pivotDoc]
 				comb := lex + bonus
-				if len(heap) < topK || comb+1e-9 >= threshold {
+				if len(heap) < topK || comb+margin >= threshold {
 					insertHit(SearchHit{
 						DocIndex:       int(pivotDoc),
 						FactID:         rec.FactID,
