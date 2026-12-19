@@ -1,5 +1,5 @@
-sakiyomi
-sakiyomi.exe
+/sakiyomi
+/sakiyomi.exe
 bin/
 dist/
 *.test
