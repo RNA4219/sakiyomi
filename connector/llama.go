@@ -126,6 +126,7 @@ type LlamaServerClient struct {
 	cachedPropsAt     time.Time
 	cachedTotalSlots  int
 	cachedBuildInfo   string
+	cachedBasalt      bool
 	cachedSavePath    string
 	cachedNCtx        int
 	envelopeCache     map[string]ChatEnvelope
@@ -256,17 +257,19 @@ func (c *LlamaServerClient) ProbeCapabilities(ctx context.Context) (RuntimeCapab
 	kvQuant := c.cachedKVQuant
 	totalSlots := c.cachedTotalSlots
 	buildInfo := c.cachedBuildInfo
+	basalt := c.cachedBasalt
 	savePathProp := c.cachedSavePath
 	nCtx := c.cachedNCtx
 	c.mu.Unlock()
 
 	if !haveWarmProps {
 		var props struct {
-			TotalSlots   int    `json:"total_slots"`
-			ModelAlias   string `json:"model_alias"`
-			ModelPath    string `json:"model_path"`
-			SlotSavePath string `json:"slot_save_path"`
-			BuildInfo    string `json:"build_info"`
+			TotalSlots   int       `json:"total_slots"`
+			ModelAlias   string    `json:"model_alias"`
+			ModelPath    string    `json:"model_path"`
+			SlotSavePath string    `json:"slot_save_path"`
+			BuildInfo    string    `json:"build_info"`
+			Basalt       *struct{} `json:"basalt"`
 			DefaultGen   struct {
 				Params struct {
 					CacheTypeK string `json:"cache_type_k"`
@@ -281,8 +284,12 @@ func (c *LlamaServerClient) ProbeCapabilities(ctx context.Context) (RuntimeCapab
 		if modelID == "" {
 			modelID = props.ModelPath
 		}
+		basalt = props.Basalt != nil || strings.HasPrefix(props.BuildInfo, "basalt ")
 		kvQuant = strings.TrimSpace(props.DefaultGen.Params.CacheTypeK)
-		if kvQuant == "" {
+		if basalt && kvQuant == "" {
+			// Keep unreported KV formats out of the q8_0 execution namespace.
+			kvQuant = "unknown"
+		} else if kvQuant == "" {
 			kvQuant = "q8_0"
 		}
 		totalSlots = props.TotalSlots
@@ -309,7 +316,8 @@ func (c *LlamaServerClient) ProbeCapabilities(ctx context.Context) (RuntimeCapab
 
 	c.mu.Lock()
 	if modelID != "" {
-		if c.cachedModelID != "" && c.cachedModelID != modelID {
+		if c.cachedModelID != "" && (c.cachedModelID != modelID || c.cachedBasalt != basalt) {
+			c.slotSaveKnown = false
 			c.tokenCache = make(map[string][]int32, 512)
 			c.tokenCacheOrder = nil
 			c.envelopeCache = make(map[string]ChatEnvelope, 8)
@@ -321,11 +329,15 @@ func (c *LlamaServerClient) ProbeCapabilities(ctx context.Context) (RuntimeCapab
 		c.cachedPropsAt = time.Now()
 		c.cachedTotalSlots = totalSlots
 		c.cachedBuildInfo = buildInfo
+		c.cachedBasalt = basalt
 		c.cachedSavePath = savePathProp
 		c.cachedNCtx = nCtx
 	}
 	saveOK := savePathProp != ""
-	if c.slotSaveKnown {
+	if basalt {
+		// Basalt exposes GET /slots but no llama.cpp slot snapshot actions.
+		saveOK = false
+	} else if c.slotSaveKnown {
 		saveOK = c.slotSaveSupported
 	} else if !saveOK {
 		// Modern llama-server omits slot_save_path from GET /props even when enabled;
@@ -566,6 +578,13 @@ func (c *LlamaServerClient) PreWarmSlot(ctx context.Context, slotID int, prompt 
 	if len(promptTokens) > 0 && len(promptTokens[0]) > 0 {
 		promptField = promptTokens[0]
 	}
+	if ok, slots := c.basaltBackend(ctx); ok {
+		// Basalt treats zero as the remaining context. Bound warming to one
+		// token, count its cost and never expose it as a generated answer.
+		res, err := c.basaltSession(ctx, slots, slotID, promptField, 1, 0)
+		res.Content = ""
+		return res, err
+	}
 	body := map[string]any{
 		"prompt":       promptField,
 		"id_slot":      slotID,
@@ -624,6 +643,9 @@ func (c *LlamaServerClient) CompleteWithSlot(ctx context.Context, req Completion
 			return CompletionResult{}, err
 		}
 		promptField = env.WrapPrompt(req.Prompt)
+	}
+	if ok, slots := c.basaltBackend(ctx); ok {
+		return c.basaltSession(ctx, slots, req.SlotID, promptField, maxTok, req.Temperature)
 	}
 
 	body := map[string]any{
@@ -711,11 +733,15 @@ func (c *LlamaServerClient) postJSON(ctx context.Context, path string, payload a
 	if err != nil {
 		return err
 	}
+	return c.postBody(ctx, path, "application/json", b, out)
+}
+
+func (c *LlamaServerClient) postBody(ctx context.Context, path, contentType string, b []byte, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return err

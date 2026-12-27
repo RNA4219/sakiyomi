@@ -92,6 +92,12 @@ CGO_ENABLED=0 go build -o sakiyomi ./cmd/sakiyomi
 printf '{"id":"1","op":"ping"}\n{"id":"2","op":"search","query":"ProjectAlpha Owner"}\n{"id":"3","op":"quit"}\n' | ./sakiyomi rpc --workdir ./workspace
 ```
 
+### Basalt (single slot)
+
+Point `--llama-url` at the server root. The connector detects Basalt via `/props` and sends exact token IDs in a one-chunk NDJSON request to `/v1/completions/stream`. The server must expose `/slots`, `/apply-template` and `/tokenize` too. A gateway exposing only chat completions is insufficient.
+
+On Basalt 0.11, a zero generation limit means the remaining context. A warm-up therefore allows **one** output token and discards its text. The server reports prompt totals and reuse counts. Per-phase timings are unavailable (zero in the CLI). Unknown KV precision is labeled `unknown`. Numeric slot pinning is limited to slot 0 on a single-slot server. The connector disables llama.cpp snapshot actions in capability planning.
+
 ### Exit Code Contract
 
 | Exit Code | Meaning |
@@ -225,6 +231,10 @@ CGO_ENABLED=0 go build -o sakiyomi ./cmd/sakiyomi
 ```
 
 ---
+
+### Basaltに接続する場合
+
+`--llama-url` にBasalt本体のベースURLを渡します。チャット専用のプロキシ経由では必要なAPIを呼べません。Basalt 0.11の単一スロットでは、先読み時の生成上限を1トークンにして出力を破棄します。0を指定すると残りの文脈が生成上限になるためです。再利用数はサーバーの応答から取得します。TTFTなどの区間別時間は取得できないため、CLIの0は未計測を表します。スロットの保存と復元は無効です。
 
 ## ライセンス
 
